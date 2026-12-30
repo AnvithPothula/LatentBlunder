@@ -1,0 +1,18 @@
+[package]
+name = "engine-rs"
+version = "0.1.0"
+edition = "2024"
+description = "LatentBlunder's own chess engine, written from scratch"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# Perft counts hundreds of millions of positions: unusable unoptimised. The
+# debug assertions stay on, so the tests still check them.
+[profile.test]
+opt-level = 3
