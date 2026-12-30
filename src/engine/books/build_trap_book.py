@@ -235,7 +235,9 @@ def compile_lines(
     """Fold curated lines into ``(zobrist key, raw move) -> (weight, band mask)``.
 
     Masks are OR-ed across lines, so a shared prefix such as 1...e5 stays
-    available to whichever bands still have some live line that needs it.
+    available to whichever bands still have some live line that needs it. A move
+    left with no band at all is dropped: written out, its empty mask would read
+    back as "unbanded", which is eligible everywhere.
     """
     folded: Dict[Tuple[int, int], Tuple[int, int]] = {}
     for line in lines:
@@ -251,7 +253,7 @@ def compile_lines(
                 weight, bands = folded.get(key, (0, 0))
                 folded[key] = (min(MAX_WEIGHT, weight + line.weight), bands | mask)
             board.push(move)
-    return folded
+    return {key: entry for key, entry in folded.items() if entry[1]}
 
 
 def write_book(entries: Mapping[Tuple[int, int], Tuple[int, int]], destination: Path) -> int:

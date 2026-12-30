@@ -298,6 +298,16 @@ class SearchConfig:
     25 are both an easy position. Bounding it at the top is what makes one
     MultiPV-8 scan enough -- unlike beta, which needs the tail."""
 
+    moves_considered: float = 0.0
+    """How many moves the bot notices, drawn from Maia's policy for a player
+    ``strength_edge`` above the opponent. It plays the best trap among those, so
+    fewer is weaker and more human. Fractions are odds: 1.5 is one move half the
+    time and two the other half. Zero means the full Stockfish scan. The bridge
+    lowers it towards one as the bot's clock runs down."""
+
+    strength_edge: int = 200
+    """Rating points above the opponent that ``moves_considered`` draws from."""
+
     mode: EngineMode = EngineMode.OPPONENT_HUMAN
     """Set per move by the bridge from the opponent's Lichess title."""
 
@@ -323,6 +333,8 @@ class SearchConfig:
         if self.narrow_path_weight < 0.0 or self.safe_reply_margin < 0 or self.safe_reply_cap < 1:
             raise ValueError("narrow_path_weight and safe_reply_margin must be non-negative, "
                              "safe_reply_cap >= 1")
+        if self.moves_considered and self.moves_considered < 1.0:
+            raise ValueError("moves_considered must be zero (off) or at least 1")
         if self.root_margin < 0:
             raise ValueError("root_margin must be non-negative")
         if not 0.0 <= self.min_reply_probability < 1.0:

@@ -157,10 +157,10 @@ def test_shipped_books_load_and_the_trap_book_branches() -> None:
     with OpeningBook(rng=random.Random(11)) as book:
         assert not book.is_empty
         board = chess.Board()
-        for san in ("e4", "e5", "Nf3", "Nc6", "Bc4"):
+        for san in ("e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"):
             board.push_san(san)
         seen = {board.san(book.probe(board).move) for _ in range(60) if book.probe(board)}  # type: ignore[union-attr]
-        assert seen == {"Nd4", "Nf6"}, f"trap book should offer both gambits here, saw {seen}"
+        assert seen == {"O-O", "b4"}, f"trap book should offer both gambits here, saw {seen}"
 
 
 def _pairs_by_owner() -> Dict[chess.Color, set[Tuple[int, int]]]:
@@ -405,3 +405,13 @@ def _main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_main())
+
+
+def test_a_trap_measured_off_everywhere_is_not_in_the_shipped_book() -> None:
+    """An empty band mask reads back as "unbanded", so it must never be written."""
+    from src.engine.books.build_trap_book import load_masks
+
+    assert all(bands for _weight, bands in compile_lines(TRAP_LINES, load_masks()).values())
+    with chess.polyglot.open_reader(SHIPPED_TRAP_BOOK) as reader:
+        entries = list(reader)
+    assert entries and all(entry.learn for entry in entries), "run build_trap_book"

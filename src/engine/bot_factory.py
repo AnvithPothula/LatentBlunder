@@ -109,22 +109,30 @@ TRAP: Final[BotSpec] = BotSpec(
 )
 
 HUMAN_PLAY: Final[Mapping[str, Any]] = {
-    "safety_threshold": 250,
-    "gambit_lambda": 0.5,
-    "gambit_floor": 450,
-    "narrow_path_weight": 10.0,
+    "safety_threshold": 350,
+    "gambit_lambda": 1.0,
+    "gambit_floor": 600,
+    "narrow_path_weight": 30.0,
     "winning_margin": 10_000,
+    "moves_considered": 1.7,
+    "strength_edge": 0,
 }
-"""How the bot plays humans: psychology first, at some cost in objective strength.
+"""How the bot plays humans: it thinks of one or two moves a player at their level would,
+and gambles on whichever is likelier to go wrong for them.
 
-- A looser floor (-250cp, sliding to -450 when the expected payout is large):
-  the odds bots perform at 2000-2700 against humans from positions a queen down,
-  so objective soundness is not what beats humans.
+- A loose floor (-350cp, sliding to -600 when the expected payout is large): the
+  odds bots perform at 2000-2700 against humans from positions a queen down, so
+  objective soundness is not what beats humans.
 - The quiet narrow-path term on: in August 2026 human games, quiet positions
   with two or fewer safe replies were blundered 22% of the time against 3%.
 - Won positions must stay won (+300), but need not stay within 200cp of the best
   move, so traps are still set while winning. Against bots the full rule holds:
   engines do not fall for them, and that cost five won games.
+- Beatable, at the opponent's level: full games against Maia-3 with the opening
+  books and simulated clocks, 150 in all: 0.89 at 15+10, 0.87 at 3+0 (+/- 0.04).
+  ``moves_considered`` is the strength dial, and the bridge turns it down with
+  the clock. Two ideas on every move scored 0.95, and searching on until one was
+  safe up to 0.99, both too strong; one idea scored 0.43 and hardly ever gambled.
 
 Never weaker by losing on purpose: Lichess flags bots that throw games."""
 

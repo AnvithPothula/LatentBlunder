@@ -27,7 +27,7 @@ from src.types import SearchConfig
 
 __all__ = [
     "AdaptivePacingController", "Cadence", "ClockValue", "SearchProfile", "TimeManager",
-    "DEFAULT_PROFILES", "clock_seconds",
+    "DEFAULT_PROFILES", "clock_seconds", "ideas_for",
 ]
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,16 @@ EMERGENCY_RESERVE_SECONDS: Final[float] = 3.0
 
 NETWORK_RESERVE_SECONDS: Final[float] = 0.25
 """Round trip to Lichess. Deducted from every budget."""
+
+
+UNHURRIED_SECONDS: Final[float] = 3.0
+"""A move budget that leaves room for everything the bot would normally consider."""
+
+
+def ideas_for(budget: float, unhurried: float) -> float:
+    """``moves_considered`` for this much time: ``unhurried`` ideas when there is
+    plenty, shrinking to one, the first instinct, as the clock runs out."""
+    return 1.0 + (unhurried - 1.0) * min(1.0, max(0.0, budget) / UNHURRIED_SECONDS)
 
 
 def clock_seconds(value: ClockValue) -> float:
@@ -147,35 +157,40 @@ class Cadence(Enum):
     SNAP = "snap"
     BAIT = "bait"
     DELIBERATE = "deliberate"
+    NORMAL = "normal"
     NONE = "none"
 
 
 @dataclass(frozen=True, slots=True)
 class AdaptivePacingController:
-    """Turns move speed into part of the play against humans.
+    """Spends the bot's clock the way a person would, against humans.
 
     Ranges are *total* move times -- search plus any added wait -- because the
     wait comes after the search: a move whose search already took longer than
     its target gets no wait at all. That is what makes SNAP a snap rather than
     a fixed pause.
 
-    Unproven as a lever. No study was found on whether an opponent's move speed
-    changes human errors, so the bridge logs every move's cadence for a later
-    look. It is bounded twice: never past the time manager's per-move budget,
-    which is what the move was allowed to cost anyway, and never at all once
-    the bot's own clock is under ``own_floor_seconds``.
+    Apart from ``snap``, ranges are shares of what the move may cost: the time
+    manager's budget, but never more than a tenth of the clock, so the bot takes
+    its time with fifteen minutes and rushes with fifteen seconds, whatever the
+    increment. Under ``own_floor_seconds`` it does not wait at all.
     """
 
     snap: Tuple[float, float] = (0.1, 0.3)
-    """Forced replies and book moves, and anything while the human is in a time
+    """In seconds. Forced replies and book moves, and anything while the human is in a time
     scramble: replying at once denies them thinking on the bot's clock."""
 
-    bait: Tuple[float, float] = (0.5, 1.0)
+    bait: Tuple[float, float] = (0.15, 0.4)
     """Traps and gambits: brisk, like a confident human, not an instant premove."""
 
-    deliberate: Tuple[float, float] = (1.0, 2.5)
-    """Quiet, balanced positions, where an instant engine reply signals that the
-    bot has seen everything."""
+    normal: Tuple[float, float] = (0.2, 0.7)
+    """Captures, checks and lopsided positions."""
+
+    deliberate: Tuple[float, float] = (0.4, 1.0)
+    """Quiet, balanced positions, where there is the most to think about."""
+
+    longest_seconds: float = 25.0
+    clock_share: float = 0.1
 
     opponent_scramble_seconds: float = 15.0
     own_floor_seconds: float = 10.0
@@ -191,7 +206,7 @@ class AdaptivePacingController:
             return Cadence.BAIT
         if quiet and abs(utility) < self.balanced_cp:
             return Cadence.DELIBERATE
-        return Cadence.NONE
+        return Cadence.NORMAL
 
     def delay(
         self, cadence: Cadence, *, elapsed: float, own_clock: float, budget: float,
@@ -200,7 +215,9 @@ class AdaptivePacingController:
         """Seconds to wait before submitting, given the search took ``elapsed``."""
         if cadence is Cadence.NONE or own_clock < self.own_floor_seconds:
             return 0.0
-        low, high = {Cadence.SNAP: self.snap, Cadence.BAIT: self.bait,
-                     Cadence.DELIBERATE: self.deliberate}[cadence]
-        wait = rng.uniform(low, high) - elapsed
+        allowance = min(budget, own_clock * self.clock_share, self.longest_seconds)
+        share = {Cadence.BAIT: self.bait, Cadence.NORMAL: self.normal,
+                 Cadence.DELIBERATE: self.deliberate}.get(cadence)
+        target = rng.uniform(*self.snap) if share is None else allowance * rng.uniform(*share)
+        wait = target - elapsed
         return max(0.0, min(wait, budget - elapsed))

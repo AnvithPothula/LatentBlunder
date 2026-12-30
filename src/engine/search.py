@@ -18,7 +18,10 @@ One search does:
 1. **Root scan.** One Stockfish MultiPV search scores every legal move. Moves
    within ``root_margin`` of the best are candidates, capped at ``max_candidates``.
    Stockfish's own best move is always first in that list, so it is always
-   available as a fallback.
+   available as a fallback. Against humans ``moves_considered`` replaces the scan
+   with a few moves drawn from Maia near the opponent's rating. If none of those
+   is safe it plays the one with the best expected result against this human,
+   never Stockfish's choice.
 2. **Opponent model.** For each candidate, Maia predicts the human reply
    distribution, which is pruned (``min_reply_probability``, ``target_reply_mass``,
    ``max_replies``) and renormalised.
@@ -46,7 +49,9 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import (
     Dict, Final, FrozenSet, List, Mapping, Optional, Protocol, Sequence, Tuple,
@@ -96,7 +101,8 @@ class HumanModel(Protocol):
     """Opponent move-likelihood source. Implemented by ``Maia3Evaluator``."""
 
     def predict_move_probabilities(
-        self, board: chess.Board, *, temperature: Optional[float] = ...
+        self, board: chess.Board, *, temperature: Optional[float] = ...,
+        ratings: Optional[Tuple[int, int]] = ...,
     ) -> MoveDistribution: ...
 
 
@@ -324,7 +330,17 @@ class AdversarialSearcher:
         book: Optional[OpeningBook] = None,
         proposer: Optional[CandidateProposer] = None,
         opponent_rating: int = DEFAULT_PROPOSAL_RATING,
+        rng: Optional[random.Random] = None,
+        workers: int = 1,
     ) -> None:
+        """``workers`` above 1 scores candidates and their replies on that many
+        threads, which needs an evaluator that is safe to share: a
+        :class:`~src.engine.stockfish.StockfishPool` of the same size."""
+        # Two executors, because a candidate waits for its replies: on one, enough
+        # waiting candidates would leave no thread to score the replies.
+        self._candidate_threads = ThreadPoolExecutor(workers) if workers > 1 else None
+        self._reply_threads = ThreadPoolExecutor(workers) if workers > 1 else None
+        self._rng = rng if rng is not None else random.Random()
         self.evaluator = evaluator
         self.human_model = human_model
         self.config = config if config is not None else SearchConfig()
@@ -383,13 +399,15 @@ class AdversarialSearcher:
 
         nodes = 0
         stats: List[CandidateStats] = []
-        for move in candidates:
-            candidate, evaluated = self._score_candidate(work, move, bot_color, settings)
+        map_candidates = self._candidate_threads.map if self._candidate_threads else map
+        for candidate, evaluated in map_candidates(
+            lambda move: self._score_candidate(work.copy(), move, bot_color, settings), candidates
+        ):
             nodes += evaluated
             stats.append(candidate)
             logger.debug(
                 "candidate %s: utility=%+.1f worst=%+d trap_delta=%+.1f safe=%s%s replies=%s",
-                move.uci(),
+                candidate.move.uci(),
                 candidate.expected_utility,
                 candidate.worst_case,
                 candidate.blunder_trap_delta,
@@ -417,16 +435,19 @@ class AdversarialSearcher:
             selected = chosen.move
         else:
             fallback_triggered = True
-            selected = best_move
+            # Against a human it keeps its own judgement: what is likeliest to
+            # work on them, not what Stockfish minds least.
+            selected = stats[0].move if settings.moves_considered else best_move
             utility = next(
-                (c.expected_utility for c in stats if c.move == best_move),
-                float(root_scores[best_move]),
+                (c.expected_utility for c in stats if c.move == selected),
+                float(root_scores[selected]),
             )
             logger.info(
                 "search: every candidate breached the -%dcp safety floor, "
-                "falling back to Stockfish's best move %s",
+                "playing %s, %s",
                 settings.safety_threshold,
-                best_move.uci(),
+                selected.uci(),
+                "the best chance it sees" if settings.moves_considered else "the best move scanned",
             )
 
         result = SearchResult(
@@ -519,7 +540,35 @@ class AdversarialSearcher:
         is pure waste -- ``_select_candidates`` discards everything past that cap
         anyway -- and MultiPV cost scales hard with line count: 40 lines at depth
         10 costs ~1s against ~0.1s for 6, on identical output for our purposes.
+
+        With ``moves_considered`` set the scan covers only the moves a human near
+        the opponent's level would notice, and "best" means best of those. No
+        move is drawn twice, so two ideas are always two different moves. One that
+        allows mate in one is dropped for the next idea, unless they all do.
         """
+        if settings.moves_considered:
+            policy = self.human_model.predict_move_probabilities(
+                board, ratings=(self.opponent_rating + settings.strength_edge, self.opponent_rating)
+            ).probabilities
+            whole, part = divmod(settings.moves_considered, 1.0)
+            looks = int(whole) + (self._rng.random() < part)
+            unseen = {move: chance for move, chance in policy.items() if chance > 0}
+            seen: Dict[chess.Move, int] = {}
+            allows_mate: Dict[chess.Move, int] = {}
+            while unseen and len(seen) < looks:
+                (move,) = self._rng.choices(list(unseen), weights=list(unseen.values()))
+                del unseen[move]
+                board.push(move)
+                try:
+                    if self._find_mate_in_one(board) is None:
+                        seen[move] = self._evaluate_bot(board, bot_color, settings.leaf_depth)
+                    else:
+                        allows_mate[move] = -engine_config.MATE_SCORE_CP
+                finally:
+                    board.pop()
+            seen = seen or allows_mate
+            return seen, min(seen, key=lambda move: (-seen[move], move.uci()))
+
         white_scores = self.evaluator.analyse_root_moves(
             board, depth=settings.root_depth, multipv=settings.max_candidates
         )
@@ -550,6 +599,10 @@ class AdversarialSearcher:
         """
         floor = scores[best_move] - settings.root_margin
         ranked = sorted(scores, key=lambda move: (-scores[move], move.uci()))
+        if settings.moves_considered:
+            # Everything noticed gets thought about: the margin would let
+            # Stockfish rule a risky move out before its payoff is known.
+            return ranked
         candidates = [move for move in ranked if scores[move] >= floor][: settings.max_candidates]
         if self.proposer is None or board is None:
             return candidates
@@ -602,9 +655,14 @@ class AdversarialSearcher:
             terminal = self._terminal_bot_score(board, bot_color)
             if terminal is not None:
                 # The opponent has no move, or the game is drawn here: the
-                # position's value is certain and there is nothing to model.
+                # position's value is certain and there is nothing to model. It
+                # is not a narrow path either: zero safe replies would rank an
+                # immediate draw above better moves that play on.
                 return (
-                    self._build_stats(move, float(terminal), terminal, terminal, (), settings),
+                    self._build_stats(
+                        move, float(terminal), terminal, terminal, (), settings,
+                        safe_replies=settings.safe_reply_cap if settings.narrow_path_weight else 0,
+                    ),
                     0,
                 )
 
@@ -644,12 +702,15 @@ class AdversarialSearcher:
             worst = engine_config.MATE_SCORE_CP
             blunder_mass = 0.0
             predicted: List[PredictedReply] = []
-            for reply, probability in replies.probabilities.items():
-                board.push(reply)
-                try:
-                    score = self._evaluate_bot(board, bot_color, settings.leaf_depth)
-                finally:
-                    board.pop()
+
+            def score_reply(reply: chess.Move) -> int:
+                after = board.copy()
+                after.push(reply)
+                return self._evaluate_bot(after, bot_color, settings.leaf_depth)
+
+            map_replies = self._reply_threads.map if self._reply_threads else map
+            scores = map_replies(score_reply, replies.probabilities)
+            for (reply, probability), score in zip(replies.probabilities.items(), scores):
                 utility += probability * score
                 worst = min(worst, score)
                 if reply in scan.blunders:

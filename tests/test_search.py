@@ -15,20 +15,22 @@ from __future__ import annotations
 import logging
 import math
 import time
-from typing import Any, Dict, List, Mapping, Optional
+from threading import Barrier
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 
 import chess
 import pytest
 
 from src.config import MATE_SCORE_CP
+from src.engine import EngineAnalysisError
 from src.engine.cache import EvalCache, position_key
 from src.engine.maia3_model import Maia3Evaluator
 from src.engine.search import (
     AdversarialSearcher, blunder_potential, gambit_floor, selection_score,
     TerminalPositionError, truncate_distribution,
 )
-from src.engine.stockfish import StockfishEvaluator
+from src.engine.stockfish import StockfishEvaluator, StockfishPool
 from src.types import CandidateStats, EngineEval, MoveDistribution, SearchConfig, win_probability
 
 # A 2-ply search must fit comfortably inside a blitz move budget. Only the upper
@@ -96,7 +98,8 @@ class ScriptedHumanModel:
         self.calls = 0
 
     def predict_move_probabilities(
-        self, board: chess.Board, *, temperature: Optional[float] = None
+        self, board: chess.Board, *, temperature: Optional[float] = None,
+        ratings: Optional[Tuple[int, int]] = None,
     ) -> MoveDistribution:
         self.calls += 1
         scripted = self.replies.get(board.fen())
@@ -382,6 +385,64 @@ def test_two_ply_search_stays_within_the_time_budget() -> None:
         assert max(timings) < MAX_SEARCH_SECONDS
 
 
+def test_workers_score_replies_at_the_same_time_and_change_nothing_else() -> None:
+    board = chess.Board()
+    root = {"e2e4": 30, "d2d4": 20, "g1f3": 10}
+    leaves = {
+        _child_fen(board, first, reply.uci()): (ord(first[0]) * 7 + index * 31) % 160
+        for first in root
+        for index, reply in enumerate(chess.Board(_child_fen(board, first)).legal_moves)
+    }
+    leaves.update({_child_fen(board, first): score for first, score in root.items()})
+
+    class Meeting(ScriptedEvaluator):
+        """Every reply waits for a second one: one at a time, this times out."""
+
+        def __init__(self) -> None:
+            super().__init__(root, leaves)
+            self.barrier = Barrier(2, timeout=5)
+
+        def evaluate(self, board: chess.Board, depth: int = 12) -> EngineEval:
+            if len(board.move_stack) == 2:
+                self.barrier.wait()
+            return super().evaluate(board, depth)
+
+    config = SearchConfig(max_candidates=3, max_replies=4)
+    alone = AdversarialSearcher(ScriptedEvaluator(root, leaves), ScriptedHumanModel({}), config=config)
+    shared = AdversarialSearcher(Meeting(), ScriptedHumanModel({}), config=config, workers=4)
+    expected, actual = alone.search(board), shared.search(board)
+
+    assert expected.nodes_evaluated == 15
+    assert (actual.move, actual.candidates, actual.nodes_evaluated) == (
+        expected.move, expected.candidates, expected.nodes_evaluated,
+    )
+
+
+def test_a_failure_on_a_worker_still_ends_the_search() -> None:
+    class Broken(ScriptedEvaluator):
+        def evaluate(self, board: chess.Board, depth: int = 12) -> EngineEval:
+            raise EngineAnalysisError("no score")
+
+    searcher = AdversarialSearcher(Broken({}, {}), ScriptedHumanModel({}), workers=4)
+    with pytest.raises(EngineAnalysisError):
+        searcher.search(chess.Board())
+
+
+def test_a_pool_search_with_real_engines_is_sound() -> None:
+    config = SearchConfig(root_depth=8, leaf_depth=8)
+    with StockfishPool(3) as pool, StockfishEvaluator() as judge, Maia3Evaluator(rating=1100) as maia:
+        searcher = AdversarialSearcher(pool, maia, config=config, workers=3)
+        for fen in (ITALIAN_FEN, MIDDLEGAME_FEN, SCHOLARS_THREAT_FEN):
+            board = chess.Board(fen)
+            result = searcher.search(board)
+            assert result.move in board.legal_moves and board.fen() == fen
+            for candidate in result.candidates:
+                board.push(candidate.move)
+                sign = -1 if board.turn == chess.WHITE else 1
+                assert abs(sign * judge.evaluate(board, 8).centipawns - candidate.objective_score) < 150
+                board.pop()
+
+
 def test_cache_absorbs_repeated_searches() -> None:
     with StockfishEvaluator() as stockfish, Maia3Evaluator(rating=1100) as maia:
         searcher = AdversarialSearcher(stockfish, maia)
@@ -649,3 +710,121 @@ def test_against_bots_the_search_plays_stockfishs_best_and_never_asks_the_human_
     searcher = AdversarialSearcher(evaluator, NoHumans())  # type: ignore[arg-type]
     result = searcher.search(chess.Board(), SearchConfig(mode=EngineMode.OPPONENT_BOT))
     assert result.move == chess.Move.from_uci("e2e4") and not result.is_trap and result.candidates == ()
+
+
+def _one_reply(board: chess.Board, scores: Mapping[str, int]) -> Tuple[Dict[str, int], Dict[str, Dict[str, float]]]:
+    """Leaf scores and replies for moves that are worth ``scores`` whatever is answered."""
+    leaves: Dict[str, int] = {}
+    replies: Dict[str, Dict[str, float]] = {}
+    for uci, score in scores.items():
+        child = board.copy()
+        child.push_uci(uci)
+        leaves[child.fen()] = leaves[_child_fen(child, "e7e5")] = score
+        replies[child.fen()] = {"e7e5": 1.0}
+    return leaves, replies
+
+
+def test_moves_considered_limits_the_bot_to_what_a_human_near_the_opponent_would_see() -> None:
+    """Strength follows the opponent's rating: the bot plays the best move it notices."""
+    import random
+
+    board = chess.Board()
+    # Stockfish loves e2e4; this human never plays it.
+    leaves, replies = _one_reply(board, {"a2a3": -20, "d2d4": 40})
+    evaluator = ScriptedEvaluator(root_scores={"e2e4": 300}, leaf_scores=leaves)
+
+    class Human(ScriptedHumanModel):
+        asked: List[Tuple[int, int]] = []
+
+        def predict_move_probabilities(  # type: ignore[no-untyped-def]
+            self, board, *, temperature=None, ratings=None
+        ):
+            if ratings is not None:
+                self.asked.append(ratings)
+            return super().predict_move_probabilities(board, temperature=temperature)
+
+    human = Human({**replies, board.fen(): {"a2a3": 0.5, "d2d4": 0.5}})
+
+    def played(moves: float) -> List[str]:
+        searcher = AdversarialSearcher(evaluator, human, opponent_rating=1200, rng=random.Random(0))
+        config = SearchConfig(moves_considered=moves, strength_edge=200)
+        return [searcher.search(board, config).move.uci() for _ in range(40)]
+
+    one, many = played(1), played(20)
+    assert set(one) == {"a2a3", "d2d4"}, "one glance is just a human move, good or bad"
+    assert set(many) == {"d2d4"}, "with everything noticed, the best of it is played"
+    assert set(human.asked) == {(1400, 1200)}
+
+
+def test_a_second_idea_is_a_different_move_and_replaces_an_unsafe_first_one() -> None:
+    """Live game FzFc9Jdt: one move noticed, scored -650cp, and played anyway."""
+    import random
+
+    board = chess.Board()
+
+    def played(human_favourite: int, ideas: int) -> set[str]:
+        leaves, replies = _one_reply(board, {"a2a3": human_favourite, "d2d4": 40})
+        evaluator = ScriptedEvaluator(root_scores={}, leaf_scores=leaves)
+        human = ScriptedHumanModel({**replies, board.fen(): {"a2a3": 0.9, "d2d4": 0.1}})
+        searcher = AdversarialSearcher(evaluator, human, rng=random.Random(0))
+        config = SearchConfig(moves_considered=ideas, safety_threshold=250)
+        return {searcher.search(board, config).move.uci() for _ in range(40)}
+
+    assert played(-650, ideas=2) == {"d2d4"}, "it can see the blunder and has something else"
+    assert played(-650, ideas=1) == {"a2a3", "d2d4"}, "rushed, it goes with its first idea"
+
+    only = chess.Board("k7/8/8/8/8/8/1q6/K7 w - - 0 1")  # Kxb2 is the only legal move
+    evaluator = ScriptedEvaluator(root_scores={}, leaf_scores={}, default_cp=-600)
+    human = ScriptedHumanModel({only.fen(): {"a1b2": 1.0}})
+    result = AdversarialSearcher(evaluator, human).search(
+        only, SearchConfig(moves_considered=2)
+    )
+    assert result.move.uci() == "a1b2", "with nothing else to see, it plays what it has"
+
+
+def test_when_nothing_is_safe_it_plays_its_own_best_chance_not_stockfishs() -> None:
+    """Both moves lose. Stockfish minds a2a3 less; this human mostly misses the
+    refutation of d2d4, so that is the better try."""
+    board = chess.Board()
+    trap = board.copy()
+    trap.push_uci("d2d4")
+    evaluator = ScriptedEvaluator(
+        root_scores={},
+        leaf_scores={
+            _child_fen(board, "a2a3"): -400, _child_fen(board, "d2d4"): -700,
+            _child_fen(trap, "h7h6"): 100, _child_fen(trap, "e7e5"): -700,
+        },
+        default_cp=-400,
+    )
+    human = ScriptedHumanModel({
+        board.fen(): {"a2a3": 0.5, "d2d4": 0.5}, trap.fen(): {"h7h6": 0.8, "e7e5": 0.2},
+    })
+    result = AdversarialSearcher(evaluator, human).search(board, SearchConfig(moves_considered=2))
+    assert result.fallback_triggered and result.move.uci() == "d2d4"
+
+
+def test_the_bot_never_allows_mate_in_one_while_it_has_another_move() -> None:
+    """Live game FzFc9Jdt: 21...Rxg3 22.Qxc7#, chosen as the best chance in a lost position."""
+    board = chess.Board("2k3rr/ppp2Q2/8/3P3p/7q/6N1/PP3PP1/2R2RK1 b - - 2 21")
+    human = ScriptedHumanModel({board.fen(): {"g8g3": 0.98, "h4d8": 0.02}})
+    evaluator = ScriptedEvaluator(root_scores={}, leaf_scores={}, default_cp=800)
+    for ideas in (1, 2):
+        searcher = AdversarialSearcher(evaluator, human)
+        moves = {searcher.search(board, SearchConfig(moves_considered=ideas)).move.uci() for _ in range(20)}
+        assert moves == {"h4d8"}, f"with {ideas} idea(s)"
+
+    lost = ScriptedHumanModel({board.fen(): {"g8g3": 1.0}})
+    result = AdversarialSearcher(evaluator, lost).search(board, SearchConfig(moves_considered=1))
+    assert result.move.uci() == "g8g3", "with no other move in mind it still has to play"
+
+
+def test_an_immediate_draw_does_not_count_as_a_narrow_path() -> None:
+    """Zero safe replies ranked a repetition above a move that was better and played on."""
+    board = chess.Board()
+    for uci in "g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1".split():
+        board.push_uci(uci)  # ...Ng8 repeats the start position a third time
+    evaluator = ScriptedEvaluator(root_scores={"f6g8": 0, "e7e5": -20}, leaf_scores={}, default_cp=-20)
+    result = AdversarialSearcher(evaluator, ScriptedHumanModel({})).search(
+        board, SearchConfig(narrow_path_weight=10.0)
+    )
+    assert result.move.uci() != "f6g8", "Black is 20cp better and should not take the draw"

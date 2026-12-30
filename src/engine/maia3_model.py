@@ -27,7 +27,7 @@ import logging
 import math
 import threading
 from collections import deque
-from typing import Any, Deque, Dict, Final, List, Mapping, Optional
+from typing import Any, Deque, Dict, Final, List, Mapping, Optional, Tuple
 
 import chess
 import torch
@@ -161,9 +161,14 @@ class Maia3Evaluator:
     # -- inference ----------------------------------------------------------
 
     def predict_move_probabilities(
-        self, board: chess.Board, *, temperature: Optional[float] = None
+        self, board: chess.Board, *, temperature: Optional[float] = None,
+        ratings: Optional[Tuple[int, int]] = None,
     ) -> MoveDistribution:
-        """Human move distribution over the legal moves of ``board``."""
+        """Human move distribution over the legal moves of ``board``.
+
+        ``ratings`` is (player to move, their opponent), for asking about someone
+        other than the modelled human; the default is the two configured seats.
+        """
         legal = list(board.legal_moves)
         if not legal:
             raise EvaluatorError(f"No legal moves to predict in {board.fen()}")
@@ -171,7 +176,7 @@ class Maia3Evaluator:
         engine = self._require_engine()
         with self._lock:
             try:
-                priors = self._policy(engine, board)
+                priors = self._policy(engine, board, ratings or (self.rating, self.opponent_rating))
             except Exception as exc:
                 raise EvaluatorError(f"Maia-3 failed on {board.fen()}: {exc}") from exc
 
@@ -181,7 +186,9 @@ class Maia3Evaluator:
         return MoveDistribution(scaled)
 
     @torch.no_grad()
-    def _policy(self, engine: Any, board: chess.Board) -> Dict[chess.Move, float]:
+    def _policy(
+        self, engine: Any, board: chess.Board, ratings: Tuple[int, int]
+    ) -> Dict[chess.Move, float]:
         """One forward pass, policy head only.
 
         The packaged ``score_moves`` also runs the value head over every
@@ -198,9 +205,9 @@ class Maia3Evaluator:
 
         mask = get_legal_moves_mask(board, engine.all_moves_dict)
         tokens = engine._tokens_from_history(engine.history).unsqueeze(0).to(engine.cfg.device)
-        ratings = (self._clamp(self.rating), self._clamp(self.opponent_rating))
         seats = [
-            torch.tensor([value], dtype=torch.long, device=engine.cfg.device) for value in ratings
+            torch.tensor([self._clamp(value)], dtype=torch.long, device=engine.cfg.device)
+            for value in ratings
         ]
 
         logits_move, _value, _ = engine.model(tokens, seats[0], seats[1])

@@ -166,7 +166,7 @@ def dashboard(
             if ply["side"] == "human" and move is not None:
                 replies[(str(move["cadence"]), bool(move["paced"]))].append({**ply, "opponent": game["opponent"]})
     out.append("\nA. CADENCE: the human's reply, after the bot's wait was applied vs withheld (coin flip)")
-    for cadence in ("snap", "bait", "deliberate"):
+    for cadence in ("snap", "bait", "normal", "deliberate"):
         out.append(_compare(cadence, replies[(cadence, True)], replies[(cadence, False)]))
 
     # B: quiet positions the human faced.

@@ -24,6 +24,7 @@ import chess
 import chess.polyglot
 
 from src import config
+from src.engine.books.build_trap_book import polyglot_raw_move
 
 __all__ = ["compile_book", "skew_weight", "band_mask", "main"]
 
@@ -64,27 +65,6 @@ def band_mask(ratings: Sequence[int]) -> int:
         nearest = config.nearest_maia_rating(rating)
         mask |= 1 << config.AVAILABLE_MAIA_RATINGS.index(nearest)
     return mask
-
-
-def polyglot_raw_move(board: chess.Board, move: chess.Move) -> int:
-    """Encode a move the way Polyglot does.
-
-    Castling is stored as king-takes-own-rook, not as the two-square king move
-    python-chess reports, so a book written with the naive encoding produces
-    entries no reader will ever match.
-    """
-    to_square = move.to_square
-    if board.is_castling(move):
-        rooks = board.occupied_co[board.turn] & board.rooks
-        to_square = chess.msb(rooks) if move.to_square > move.from_square else chess.lsb(rooks)
-    promotion = 0 if move.promotion is None else move.promotion - 1
-    return (
-        (promotion << 12)
-        | (chess.square_rank(move.from_square) << 9)
-        | (chess.square_file(move.from_square) << 6)
-        | (chess.square_rank(to_square) << 3)
-        | chess.square_file(to_square)
-    )
 
 
 def compile_book(

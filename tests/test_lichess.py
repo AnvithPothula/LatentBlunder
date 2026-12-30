@@ -26,6 +26,7 @@ from src.engine.search import AdversarialSearcher
 from src.engine.stockfish import StockfishEvaluator
 from src.lichess.bot import BotConfig, LichessBot
 from src.lichess.time_manager import DEFAULT_PROFILES, TimeManager, clock_seconds
+from src.types import SearchConfig
 from tests.test_search import ScriptedEvaluator, ScriptedHumanModel
 
 BOT_ID = "ourbot"
@@ -51,6 +52,9 @@ class StubMaia(ScriptedHumanModel):
     def set_rating(self, rating: int) -> None:
         self.ratings_loaded.append(rating)
         self.rating = rating
+
+    def set_opponent_rating(self, rating: int) -> None:
+        self.opponent_rating = rating
 
 
 class FakeAccount:
@@ -402,7 +406,7 @@ def test_board_resyncs_from_the_moves_string_after_a_replay() -> None:
     board = chess.Board()
     for uci in "e2e4 e7e5 g1f3 b8c6".split():
         board.push_uci(uci)
-    assert len(bots.moves) == 2, "both identical states are our turn, both get a move"
+    assert len(bots.moves) == 1, "the resent state is already answered"
     for _, uci in bots.moves:
         assert chess.Move.from_uci(uci) in board.legal_moves, "replayed state produced an illegal move"
 
@@ -505,8 +509,10 @@ def _challenge(**challenger: Any) -> Dict[str, Any]:
 def test_only_humans_in_the_mined_band_at_the_mined_speeds_are_accepted() -> None:
     bot, _ = build_bot(FakeBots())
     assert bot._decline_reason(_challenge()) is None
-    assert bot._decline_reason(_challenge(rating=1099)) == "generic"
-    assert bot._decline_reason(_challenge(rating=1701)) == "generic"
+    assert bot._decline_reason(_challenge(rating=1000)) is None
+    assert bot._decline_reason(_challenge(rating=2000)) is None
+    assert bot._decline_reason(_challenge(rating=999)) == "generic"
+    assert bot._decline_reason(_challenge(rating=2001)) == "generic"
     assert bot._decline_reason(_challenge(rating=None)) == "generic"
     assert bot._decline_reason(_challenge(title="BOT")) == "noBot"
     assert bot._decline_reason({**_challenge(), "speed": "bullet"}) == "tooFast"
@@ -729,18 +735,54 @@ def test_pacing_classifies_moves_and_never_spends_the_bots_own_time() -> None:
     assert pace.classify(**{**calm, "forced": True}) is Cadence.SNAP
     assert pace.classify(**{**calm, "book": True}) is Cadence.SNAP
     assert pace.classify(**{**calm, "trap": True}) is Cadence.BAIT
-    assert pace.classify(**{**calm, "utility": 600.0}) is Cadence.NONE, "not balanced"
-    assert pace.classify(**{**calm, "quiet": False}) is Cadence.NONE
+    assert pace.classify(**{**calm, "utility": 600.0}) is Cadence.NORMAL, "not balanced"
+    assert pace.classify(**{**calm, "quiet": False}) is Cadence.NORMAL
 
     rng = random.Random(0)
+
+    def waits(cadence: Cadence, clock: float, budget: float, elapsed: float = 0.0) -> List[float]:
+        return [
+            pace.delay(cadence, elapsed=elapsed, own_clock=clock, budget=budget, rng=rng) for _ in range(200)
+        ]
+
     for cadence in Cadence:
-        assert pace.delay(cadence, elapsed=0.0, own_clock=9.9, budget=30.0, rng=rng) == 0.0, "own clock < 10s"
-    for _ in range(50):
-        wait = pace.delay(Cadence.DELIBERATE, elapsed=0.4, own_clock=120.0, budget=30.0, rng=rng)
-        assert 1.0 - 0.4 <= wait <= 2.5 - 0.4, "ranges are total move time, search included"
-        assert pace.delay(Cadence.SNAP, elapsed=0.4, own_clock=120.0, budget=30.0, rng=rng) == 0.0
-    assert pace.delay(Cadence.DELIBERATE, elapsed=0.5, own_clock=120.0, budget=0.8, rng=rng) <= 0.3 + 1e-9, \
-        "never past the move's time budget"
+        assert set(waits(cadence, 9.9, 30.0)) == {0.0}, "own clock < 10s"
+    assert set(waits(Cadence.NONE, 900.0, 30.0)) == {0.0}
+    assert max(waits(Cadence.SNAP, 900.0, 30.0)) <= 0.3, "forced and book moves stay quick"
+    long = waits(Cadence.DELIBERATE, 900.0, 32.0)
+    assert 10.0 <= min(long) and 20.0 < max(long) <= 25.0, "with fifteen minutes it takes its time"
+    assert max(waits(Cadence.DELIBERATE, 15.0, 11.75)) <= 1.5, "it rushes when short, whatever the increment"
+    assert max(waits(Cadence.DELIBERATE, 900.0, 32.0, elapsed=4.0)) <= 21.0, "thinking time counts"
+    assert max(waits(Cadence.DELIBERATE, 120.0, 0.8, elapsed=0.5)) <= 0.3, "never past the move's budget"
+
+
+def test_the_bot_considers_less_as_its_clock_runs_out() -> None:
+    from src.lichess.time_manager import ideas_for
+
+    manager = TimeManager()
+    clocks = [900.0, 90.0, 40.0, 20.0, 3.0]
+    ideas = [ideas_for(manager.budget_seconds(clock, 0.0), 2.0) for clock in clocks]
+    assert ideas == sorted(ideas, reverse=True) and ideas[0] == 2.0 and ideas[-1] == 1.0
+    assert 1.5 < ideas[1] < 2.0
+
+
+def test_a_position_the_searcher_calls_drawn_still_gets_the_bots_own_move() -> None:
+    """It used to play Stockfish's best here."""
+    bot, _ = build_bot(FakeBots())
+    asked: List[chess.Board] = []
+
+    class Searcher:
+        def search(self, board: chess.Board, config: SearchConfig) -> Any:
+            asked.append(board)
+            return type("Result", (), {"move": chess.Move.from_uci("a2a3")})()
+
+    bot.searcher = Searcher()  # type: ignore[assignment]
+    board = chess.Board()
+    for uci in "g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8".split():
+        board.push_uci(uci)
+    assert board.is_repetition(3)
+    assert bot._fallback_move(board, SearchConfig()) == chess.Move.from_uci("a2a3")
+    assert not asked[0].is_repetition(2) and asked[0].halfmove_clock == 0 and board.is_repetition(3)
 
 
 def test_humans_get_paced_moves_and_bots_get_them_at_once() -> None:
@@ -765,7 +807,7 @@ def test_humans_get_paced_moves_and_bots_get_them_at_once() -> None:
 
     human_waits, human = waits_in(_game_full())
     assert sum(human.cadence.values()) == 1, "every move's cadence is counted for the log"
-    assert human_waits and all(0.0 < w <= 2.5 for w in human_waits), "a quiet opening move deliberates"
+    assert human_waits and all(2.0 < w <= 10.3 for w in human_waits), "a quiet opening move deliberates"
     engine = {**_game_full(), "black": {"id": "otherbot", "name": "OtherBot", "rating": 2000, "title": "BOT"}}
     bot_waits, versus_bot = waits_in(engine)
     assert bot_waits == [] and versus_bot.cadence == {}
@@ -797,6 +839,32 @@ def test_each_human_move_is_logged_with_its_telemetry_and_a_coin_flipped_wait(tm
     assert len(moves) == 40 and {"cadence", "paced", "safe_replies", "utility", "trap"} <= set(moves[0])
     paced = [m["paced"] for m in moves]
     assert 10 < sum(paced) < 30, "about half the waits applied, half withheld"
+
+
+def test_a_slow_search_does_not_turn_a_paced_move_into_a_control(tmp_path: Any) -> None:
+    """The log keeps the coin flip even when the search outran the wait."""
+    import itertools
+    import json
+    import random
+    from types import SimpleNamespace
+
+    import pytest
+
+    from src.lichess import bot as bridge
+
+    log = tmp_path / "games.jsonl"
+    bot, _ = build_bot(FakeBots())
+    bot.config = BotConfig(pacing=True, pacing_share=0.5, game_log=log)
+    bot._rng = random.Random(3)
+    session = bot._start_session("g1", _game_full())
+    ticks = itertools.count(step=25.0)  # every search appears to take 25 seconds
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: next(ticks), time=time.time))
+        for _ in range(40):
+            bot._advance(session, {"moves": "", "status": "started", "wtime": 300000, "btime": 300000})
+    moves = [json.loads(line) for line in log.read_text().splitlines() if '"move"' in line]
+    assert len(moves) == 40 and all(m["wait"] == 0 for m in moves), "no wait outlasts the search"
+    assert 10 < sum(m["paced"] for m in moves) < 30, "the flip is logged, not the wait"
 
 
 
@@ -876,3 +944,86 @@ def test_a_rejected_move_keeps_the_bot_listening_instead_of_abandoning(tmp_path:
     bot.play_game("g1")
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert rows[-1]["event"] == "finish" and rows[-1]["status"] == "draw", "the result was still read"
+
+
+# --- one game's failure must not cost the next ------------------------------
+
+
+def test_an_accepted_challenge_that_never_starts_frees_the_slot(monkeypatch: Any) -> None:
+    from src.lichess import bot as bridge
+
+    now = [1000.0]
+    monkeypatch.setattr(bridge, "time", type("Clock", (), {
+        "monotonic": staticmethod(lambda: now[0]), "time": staticmethod(lambda: now[0]),
+        "sleep": staticmethod(lambda _s: None)}))
+    bot, _ = build_bot(FakeBots())
+    bot._handle_event(challenge_event("c1"))
+    assert not bot.is_idle(), "the game should be about to start"
+    now[0] += 59
+    assert not bot._reserve("c2"), "still within the grace period"
+    now[0] += 2
+    assert bot.is_idle() and bot._reserve("c2")
+    now[0] += 3600
+    assert not bot.is_idle(), "only an accepted challenge expires; the challenger times its own"
+
+
+def test_drops_between_healthy_connections_do_not_add_up() -> None:
+    from src.lichess.bot import GAME_STREAM_ATTEMPTS
+
+    moves = "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d3 f8c5 c2c3 d7d6 e1g1 e8g8 a2a3 a7a6 b2b3 b7b6".split()
+
+    class Dropping(FakeBots):
+        calls = 0
+
+        def stream_game_state(self, game_id: str) -> Iterator[Mapping[str, Any]]:
+            self.calls += 1
+            if self.calls > len(moves):
+                yield _game_full(" ".join(moves))  # no new move from here on
+            else:
+                yield _game_full(" ".join(moves[: self.calls]))
+            raise _dropped()
+
+    bots = Dropping()
+    bot, _ = build_bot(bots)
+    bot.play_game("g1")
+    assert bots.calls == len(moves) + GAME_STREAM_ATTEMPTS, "gives up only on failures in a row"
+
+
+def test_a_state_sent_before_our_move_arrived_is_not_answered_twice() -> None:
+    bots = FakeBots(game_states={"g1": [
+        _game_full(),
+        {**_game_state(""), "bdraw": True},  # a draw offer made while we were searching
+        _game_state("e2e4 e7e5"),
+        _game_state("e2e4 e7e5", "aborted"),
+    ]})
+    bot, _ = build_bot(bots)
+    bot.play_game("g1")
+    assert len(bots.moves) == 2, "one reply per position"
+
+
+def test_a_rejected_move_is_searched_again_when_the_state_is_resent() -> None:
+    bots = FakeBots(game_states={"g1": [_game_full(), _game_state(""), _game_state("", "aborted")]})
+    bots.raise_on_move = [response_error(400)]
+    bot, _ = build_bot(bots)
+    bot.play_game("g1")
+    assert len(bots.moves) == 1
+
+
+def test_the_humans_scramble_never_makes_the_bot_slower_than_its_own_clock_allows() -> None:
+    from dataclasses import replace
+
+    bot, _ = build_bot(FakeBots())
+    bot.config = replace(bot.config, pacing=True)
+    seen = _searched_with(bot)
+    session = bot._start_session("g1", _game_full())
+    for ours, theirs in ((2000, 10000), (300000, 10000)):
+        bot._advance(session, {"moves": "", "status": "started", "wtime": ours, "btime": theirs})
+    panic, fast = (profile.config for profile in bot.time_manager.profiles[:2])
+    assert [c.leaf_depth for c in seen] == [panic.leaf_depth, fast.leaf_depth]
+
+
+def test_maia_is_told_the_rating_of_the_bot_the_human_is_facing() -> None:
+    bot, maia = build_bot(FakeBots())
+    bot._start_session("g1", {**_game_full(), "white": {"id": BOT_ID, "rating": 2013},
+                              "black": {"id": "human", "rating": 1250}})
+    assert (maia.rating, maia.opponent_rating) == (1250, 2013)

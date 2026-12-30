@@ -13,9 +13,10 @@ from __future__ import annotations
 import math
 
 import chess
+import pytest
 
 from src.engine.maia3_model import Maia3Evaluator, temperature_softmax
-from src.engine.stockfish import StockfishEvaluator
+from src.engine.stockfish import StockfishEvaluator, StockfishPool
 from src.types import EngineEval, MoveDistribution, win_probability
 
 SUM_TOLERANCE = 1e-5
@@ -139,3 +140,52 @@ def _main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_main())
+
+
+def test_stockfish_is_restarted_when_its_process_dies() -> None:
+    """One crash used to resign the current game and every game after it."""
+    import os
+    import signal
+
+    with StockfishEvaluator() as stockfish:
+        for _ in range(2):  # the restarted engine is restarted too
+            assert stockfish._engine is not None
+            pid = stockfish._engine.protocol.transport.get_pid()
+            os.kill(pid, signal.SIGKILL)
+            assert abs(stockfish.evaluate(chess.Board(), depth=6).centipawns) < 150
+        assert len(stockfish.analyse_root_moves(chess.Board(), depth=4, multipv=3)) == 3
+
+
+def test_pool_never_gives_one_process_to_two_threads_and_survives_a_crash() -> None:
+    import os
+    import signal
+    from concurrent.futures import ThreadPoolExecutor
+
+    with StockfishPool(3) as pool:
+        engines = [pool._idle.get() for _ in range(3)]
+        for engine in engines:
+            pool._idle.put(engine)
+        assert len({id(engine) for engine in engines}) == 3
+        assert engines[0]._engine is not None
+        os.kill(engines[0]._engine.protocol.transport.get_pid(), signal.SIGKILL)
+
+        busy: set[int] = set()
+
+        def use(engine: StockfishEvaluator) -> float:
+            assert id(engine) not in busy
+            busy.add(id(engine))
+            centipawns = engine.evaluate(chess.Board(), depth=6).centipawns
+            busy.remove(id(engine))
+            return centipawns
+
+        with ThreadPoolExecutor(8) as threads:
+            scores = list(threads.map(lambda _: pool._borrow(use), range(24)))
+        assert all(abs(score) < 150 for score in scores)
+        assert pool._idle.qsize() == 3, "every process is handed back"
+
+    assert all(engine._engine is None for engine in engines), "closing ends every process"
+
+
+def test_pool_needs_at_least_one_process() -> None:
+    with pytest.raises(ValueError):
+        StockfishPool(0)

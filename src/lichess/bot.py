@@ -45,8 +45,8 @@ from src.engine.book import OpeningBook
 from src.engine.bot_factory import SKEW, STANDARD, build_book, for_humans
 from src.engine.policy_generator import load_proposer
 from src.engine.search import AdversarialSearcher, TerminalPositionError
-from src.lichess.time_manager import AdaptivePacingController, Cadence, TimeManager, clock_seconds
-from src.types import EngineMode, MoveSource
+from src.lichess.time_manager import AdaptivePacingController, Cadence, TimeManager, clock_seconds, ideas_for
+from src.types import EngineMode, MoveSource, SearchConfig
 
 __all__ = ["BotConfig", "LichessBot", "LichessClient", "RatingAdaptiveModel", "main"]
 
@@ -110,8 +110,11 @@ reset it with the bot's clock at zero. tq8SjaTx and wczLemzW were the same."""
 _STREAM_END: Final[object] = object()
 
 GAME_STREAM_ATTEMPTS: Final[int] = 8
-"""Reconnects to one game's stream before giving it up. The game goes on on
+"""Consecutive failed connections to one game's stream before giving it up. The game goes on on
 the server whether or not we are listening."""
+
+GAME_START_SECONDS: Final[float] = 60.0
+"""How long an accepted challenge may hold the slot without its game starting."""
 
 SPEEDS: Final[tuple[str, ...]] = (
     "ultraBullet", "bullet", "blitz", "rapid", "classical", "correspondence",
@@ -166,6 +169,8 @@ class RatingAdaptiveModel(Protocol):
 
     def set_rating(self, rating: int) -> None: ...
 
+    def set_opponent_rating(self, rating: int) -> None: ...
+
 
 @dataclass(frozen=True, slots=True)
 class BotConfig:
@@ -180,13 +185,14 @@ class BotConfig:
     move_attempts: int = 3
     stall_check_seconds: float = STALL_CHECK_SECONDS
 
-    min_rating: int = 1100
-    max_rating: int = 1700
-    """The band the skew positions were mined in. Outside it the skew was never
-    measured, so a game there adds noise to the experiment, not evidence."""
+    min_rating: int = 1000
+    max_rating: int = 2000
+    """Wider than the 1100-1700 band the skew positions were mined in, for more
+    opponents. The skew was never measured outside that band, so leave those
+    games out when judging the repertoire."""
 
     speeds: frozenset[str] = frozenset({"blitz", "rapid"})
-    """Also the mined speeds, for the same reason."""
+    """The mined speeds: the skew was measured at no others."""
 
     control_share: float = 0.5
     """Chance a game is played with the standard book instead of the repertoire."""
@@ -198,11 +204,11 @@ class BotConfig:
     """Pace moves against humans with :class:`AdaptivePacingController`. Bots get
     every move at once: the daily game quota, not their feelings, is the limit."""
 
-    pacing_share: float = 0.5
-    """Chance a move's wait is actually applied. The cadence is chosen by the
-    position -- snaps for forced moves, waits for quiet ones -- so comparing
-    cadences compares positions. A coin flip within each cadence is what lets
-    paced and unpaced replies to the same kind of position be compared."""
+    pacing_share: float = 1.0
+    """Chance a move's wait is actually applied. Below 1 it runs an experiment on
+    whether pacing makes humans err: the cadence is chosen by the position, so
+    only a coin flip within each cadence compares like with like. The cost is
+    that the withheld half of the moves are played at once."""
 
     psychological: bool = True
     """Play humans with ``bot_factory.HUMAN_PLAY`` -- looser floor, narrow paths,
@@ -229,6 +235,10 @@ class GameSession:
     arm: str = ""
     front_book_moves: int = 0
     opponent_bot: bool = False
+    answered: Optional[str] = None
+    """The move list the bot last replied to. A state still showing it was sent
+    before that reply arrived, e.g. for a draw offer made while we searched."""
+
     cadence: Dict[str, int] = field(default_factory=dict)
     """Moves per cadence, logged at the finish so pacing can be judged later."""
 
@@ -263,6 +273,7 @@ class LichessBot:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._reservation: Optional[str] = None
+        self._start_deadline: Optional[float] = None
         self._game_thread: Optional[threading.Thread] = None
 
     # -- lifecycle ----------------------------------------------------------
@@ -315,8 +326,20 @@ class LichessBot:
     def is_idle(self) -> bool:
         """No game running and no challenge holding the slot."""
         with self._lock:
-            running = self._game_thread is not None and self._game_thread.is_alive()
-            return self._reservation is None and not running
+            return self._slot_free()
+
+    def _slot_free(self) -> bool:
+        """Whether a new game may take the slot. Call with the lock held.
+
+        An accepted challenge whose game never starts (aborted, or its gameStart
+        lost) would otherwise hold the slot until the bot was restarted.
+        """
+        if self._game_thread is not None and self._game_thread.is_alive():
+            return False
+        if self._start_deadline is not None and time.monotonic() >= self._start_deadline:
+            logger.warning("lichess: %s was accepted but never started, freeing the slot", self._reservation)
+            self._reservation = self._start_deadline = None
+        return self._reservation is None
 
     def _after_response_error(self, context: str, exc: ResponseError, backoff: float) -> float:
         if exc.status_code == 429:
@@ -380,6 +403,10 @@ class LichessBot:
         logger.info("challenge %s from %s: accepted", challenge_id, who)
         if not self._call_api("accept", lambda: self.client.bots.accept_challenge(challenge_id)):
             self._release(challenge_id)
+            return
+        with self._lock:
+            if self._reservation == challenge_id:
+                self._start_deadline = time.monotonic() + GAME_START_SECONDS
 
     def _decline_reason(self, challenge: Mapping[str, Any]) -> Optional[ChallengeDeclineReason]:
         """``None`` to accept, otherwise the Lichess decline reason to send."""
@@ -429,9 +456,7 @@ class LichessBot:
 
     def _reserve(self, key: str) -> bool:
         with self._lock:
-            if self._reservation is not None:
-                return False
-            if self._game_thread is not None and self._game_thread.is_alive():
+            if not self._slot_free():
                 return False
             self._reservation = key
             return True
@@ -439,7 +464,7 @@ class LichessBot:
     def _release(self, key: str) -> None:
         with self._lock:
             if self._reservation == key:
-                self._reservation = None
+                self._reservation = self._start_deadline = None
 
     def _handle_game_start(self, game: Mapping[str, Any]) -> None:
         game_id = _game_id(game)
@@ -452,7 +477,7 @@ class LichessBot:
                     game_id, self._reservation,
                 )
                 return
-            self._reservation = game_id
+            self._reservation, self._start_deadline = game_id, None
             thread = threading.Thread(
                 target=self._run_game, args=(game_id,), name=f"lichess-game-{game_id}", daemon=True
             )
@@ -476,7 +501,11 @@ class LichessBot:
         session: Optional[GameSession] = None
         backoff = self.config.reconnect_backoff_seconds
         try:
-            for attempt in range(1, GAME_STREAM_ATTEMPTS + 1):
+            attempt = 0
+            while attempt < GAME_STREAM_ATTEMPTS:
+                attempt += 1
+                opened = time.monotonic()
+                moves_before = session.moves_played if session is not None else 0
                 try:
                     events = self._game_events(game_id)
                     while True:
@@ -513,6 +542,9 @@ class LichessBot:
                             if session is None:
                                 logger.warning("game %s: gameState before gameFull, ignoring", game_id)
                                 continue
+                            if event.get("status") == "started" and event.get("moves") == session.answered:
+                                logger.debug("game %s: already answered this position", game_id)
+                                continue
                             if not self._advance(session, event):
                                 return
                         else:
@@ -524,6 +556,12 @@ class LichessBot:
                     logger.warning("game %s: stream failed with HTTP %s", game_id, exc.status_code)
                 except NETWORK_ERRORS as exc:
                     logger.warning("game %s: stream dropped (%s)", game_id, exc)
+                # Only consecutive failures count: a connection that lasted or
+                # brought moves was healthy, however many came before it.
+                if time.monotonic() - opened >= STABLE_STREAM_SECONDS or (
+                    session is not None and session.moves_played > moves_before
+                ):
+                    attempt, backoff = 0, self.config.reconnect_backoff_seconds
                 logger.info("game %s: reconnecting in %.0fs (%d/%d)",
                             game_id, backoff, attempt, GAME_STREAM_ATTEMPTS)
                 if self._stop.wait(backoff):
@@ -585,6 +623,8 @@ class LichessBot:
         maia_rating = opponent_rating
         try:
             self.human_model.set_rating(maia_rating)
+            # Who the human is facing: Maia conditions on both seats.
+            self.human_model.set_opponent_rating(_rating_of(white if my_color == chess.WHITE else black))
         except EvaluatorError as exc:
             logger.error("game %s: could not model rating %d (%s), keeping %d",
                          game_id, maia_rating, exc, self.human_model.rating)
@@ -677,12 +717,19 @@ class LichessBot:
             is_white=session.my_color == chess.WHITE,
         )
         if pacing and 0 < their_clock < self.pacing.opponent_scramble_seconds:
-            # A wait cannot make a slow search fast; a cheaper profile can.
-            search_config = self.time_manager.profiles[min(1, len(self.time_manager.profiles) - 1)].config
+            # A wait cannot make a slow search fast; a cheaper profile can. Never
+            # a dearer one: our own clock may already have asked for less.
+            fast = self.time_manager.profiles[min(1, len(self.time_manager.profiles) - 1)]
+            own = self.time_manager.select_profile(own_clock, increment)
+            search_config = min(own, fast, key=lambda profile: profile.budget_seconds).config
         if session.opponent_bot:
             search_config = replace(search_config, mode=EngineMode.OPPONENT_BOT)
         elif self.config.psychological:
             search_config = for_humans(search_config)
+            budget = self.time_manager.budget_seconds(own_clock, increment)
+            search_config = replace(
+                search_config, moves_considered=ideas_for(budget, search_config.moves_considered)
+            )
             if 0 < their_clock < LOW_CLOCK_SECONDS:
                 search_config = replace(
                     search_config,
@@ -694,12 +741,13 @@ class LichessBot:
         except TerminalPositionError:
             # The searcher scores a repetition or fifty-move position as a draw
             # and declines to search it, but the server has not ended the game.
-            # Any legal move beats the clock running out; Stockfish's best is
-            # the least bad. Caught before EvaluatorError, which would resign.
-            move = self._fallback_move(session.board)
+            # Any legal move beats the clock running out. Caught before
+            # EvaluatorError, which would resign.
+            move = self._fallback_move(session.board, search_config)
             logger.warning("game %s: search declined a drawn position, playing %s",
                            session.game_id, session.board.san(move))
-            self._submit_move(session.game_id, move.uci())
+            if self._submit_move(session.game_id, move.uci()):
+                session.answered = str(state.get("moves", ""))
             return True
         except EvaluatorError as exc:
             logger.error("game %s: search failed (%s), resigning", session.game_id, exc)
@@ -713,16 +761,16 @@ class LichessBot:
             "game %s: playing %s (depth %d/%d) %s",
             session.game_id, san, search_config.root_depth, search_config.leaf_depth, result.summary(),
         )
-        cadence, wait = Cadence.NONE, 0.0
+        cadence, paced, wait = Cadence.NONE, False, 0.0
         if pacing:
-            cadence, wait = self._pace(
+            cadence, paced, wait = self._pace(
                 session, result, time.monotonic() - started, own_clock, increment, their_clock,
             )
         if not session.opponent_bot:
             chosen = next((c for c in result.candidates if c.move == result.move), None)
             self._record({
                 "event": "move", "game": session.game_id, "ply": session.board.ply(),
-                "cadence": cadence.value, "paced": wait > 0, "wait": round(wait, 2),
+                "cadence": cadence.value, "paced": paced, "wait": round(wait, 2),
                 "safe_replies": chosen.safe_replies if chosen else None,
                 "utility": round(float(result.expected_utility), 1),
                 "objective": chosen.objective_score if chosen else None,
@@ -735,14 +783,20 @@ class LichessBot:
             # -- brings a fresh search from the server's own move list.
             # Abandoning made a rejected move a certain loss on time.
             logger.error("game %s: could not submit %s; waiting for the server's state", session.game_id, san)
+        else:
+            session.answered = str(state.get("moves", ""))
         return True
 
     def _pace(
         self, session: GameSession, result: Any, elapsed: float,
         own_clock: float, increment: float, their_clock: float,
-    ) -> Tuple[Cadence, float]:
+    ) -> Tuple[Cadence, bool, float]:
         """Wait out the move's cadence, on the stop event so shutdown is not held
-        up. Returns the cadence and the wait actually applied."""
+        up. Returns the cadence, the coin flip, and the wait actually applied.
+
+        The flip is returned rather than inferred from the wait: a slow search
+        leaves nothing to wait for, and reading that as the control half would
+        sort slow positions into it."""
         board, move = session.board, result.move
         chosen = next((c for c in result.candidates if c.move == move), None)
         cadence = self.pacing.classify(
@@ -757,22 +811,23 @@ class LichessBot:
             cadence, elapsed=elapsed, own_clock=own_clock,
             budget=self.time_manager.budget_seconds(own_clock, increment), rng=self._rng,
         )
-        if self._rng.random() >= self.config.pacing_share:
+        paced = self._rng.random() < self.config.pacing_share
+        if not paced:
             wait = 0.0  # the control half of the coin flip
         session.cadence[cadence.value] = session.cadence.get(cadence.value, 0) + 1
         if wait > 0:
             logger.debug("game %s: %s, waiting %.2fs", session.game_id, cadence.value, wait)
             self._stop.wait(wait)
-        return cadence, wait
+        return cadence, paced, wait
 
-    def _fallback_move(self, board: chess.Board) -> chess.Move:
+    def _fallback_move(self, board: chess.Board, config: SearchConfig) -> chess.Move:
+        """The bot's usual choice, with the history that made it a draw forgotten."""
+        fresh = board.copy(stack=False)
+        fresh.halfmove_clock = 0
         try:
-            best = self.searcher.evaluator.analyse_root_moves(board, depth=8, multipv=1)
-            if best:
-                return next(iter(best))
+            return self.searcher.search(fresh, config).move
         except EvaluatorError:
-            pass
-        return next(iter(board.legal_moves))
+            return next(iter(board.legal_moves))
 
     def _sync_board(self, session: GameSession, moves_text: str) -> None:
         """Rebuild the position from the authoritative move list.
@@ -881,7 +936,7 @@ def main() -> int:
     import argparse
     from contextlib import ExitStack
 
-    from src.engine import Maia3Evaluator, StockfishEvaluator
+    from src.engine import Maia3Evaluator, StockfishPool
 
     parser = argparse.ArgumentParser(prog="python -m src.lichess.bot", description="Lichess bot bridge.")
     parser.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
@@ -957,13 +1012,14 @@ def main() -> int:
                 return 1
             assert book is not None, f"the {spec.name} arm opens a book"
             books[spec.name] = stack.enter_context(book)
-        stockfish = stack.enter_context(StockfishEvaluator())
+        stockfish = stack.enter_context(StockfishPool(engine_config.STOCKFISH_WORKERS))
         maia = stack.enter_context(Maia3Evaluator(engine_config.DEFAULT_MAIA_RATING))
         bot = LichessBot(
             client,
             AdversarialSearcher(
                 stockfish, maia, book=books[STANDARD.name],
                 proposer=None if args.no_policy else load_proposer(),
+                workers=engine_config.STOCKFISH_WORKERS,
             ),
             maia,
             config=config,

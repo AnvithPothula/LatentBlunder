@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import atexit
+import logging
+from concurrent.futures import CancelledError
+from contextlib import ExitStack
 from pathlib import Path
+from queue import SimpleQueue
 from types import TracebackType
-from typing import Dict, Optional, Type
+from typing import Callable, Dict, List, Optional, Type, TypeVar
 
 import chess
 import chess.engine
@@ -14,7 +18,11 @@ from src import config
 from src.engine import EngineAnalysisError, EngineInitializationError
 from src.types import EngineEval
 
-__all__ = ["StockfishEvaluator"]
+__all__ = ["StockfishEvaluator", "StockfishPool"]
+
+logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 class StockfishEvaluator:
@@ -41,35 +49,54 @@ class StockfishEvaluator:
         hash_mb: int = config.STOCKFISH_HASH_MB,
         timeout: float = config.ENGINE_STARTUP_TIMEOUT,
     ) -> None:
-        path = binary if binary is not None else config.stockfish_binary()
-        try:
-            self._engine: Optional[chess.engine.SimpleEngine] = chess.engine.SimpleEngine.popen_uci(
-                str(path), timeout=timeout
-            )
-        except (OSError, chess.engine.EngineError, TimeoutError) as exc:
-            raise EngineInitializationError(f"Could not start Stockfish at {path}: {exc}") from exc
-
-        # Registered before configure() so a failure mid-setup still gets reaped.
+        self._path = binary if binary is not None else config.stockfish_binary()
+        self._options = {"Threads": threads, "Hash": hash_mb}
+        self._timeout = timeout
+        self._engine: Optional[chess.engine.SimpleEngine] = None
+        self._engine = self._spawn()
         atexit.register(self.close)
 
+    def _spawn(self) -> chess.engine.SimpleEngine:
+        """A started and configured Stockfish process, or none at all."""
         try:
-            self._engine.configure({"Threads": threads, "Hash": hash_mb})
-        except (chess.engine.EngineError, chess.engine.EngineTerminatedError) as exc:
-            self.close()
+            engine = chess.engine.SimpleEngine.popen_uci(str(self._path), timeout=self._timeout)
+        except (OSError, chess.engine.EngineError, TimeoutError) as exc:
+            raise EngineInitializationError(f"Could not start Stockfish at {self._path}: {exc}") from exc
+        try:
+            engine.configure(self._options)
+        except (chess.engine.EngineError, TimeoutError, CancelledError) as exc:
+            engine.close()
             raise EngineInitializationError(f"Could not configure Stockfish: {exc}") from exc
+        return engine
+
+    def _analyse(self, board: chess.Board, depth: int, multipv: int) -> List[chess.engine.InfoDict]:
+        """One analysis, restarting a dead engine once.
+
+        The process is shared by every game, so without the restart one crash
+        resigned the current game and every game after it.
+        """
+        for retried in (False, True):
+            engine = self._require_engine()
+            try:
+                return engine.analyse(board, chess.engine.Limit(depth=depth), multipv=multipv)
+            except (chess.engine.EngineTerminatedError, CancelledError) as exc:
+                # CancelledError is how python-chess reports a death mid-search.
+                # A different (or no) engine now means close() ended this one.
+                if retried or self._engine is not engine:
+                    raise EngineAnalysisError(f"Stockfish died on {board.fen()}: {exc}") from exc
+                logger.warning("stockfish: engine died (%s), restarting it", exc)
+                engine.close()
+                self._engine = self._spawn()
+            except (chess.engine.EngineError, TimeoutError) as exc:
+                raise EngineAnalysisError(f"Stockfish failed on {board.fen()}: {exc}") from exc
+        raise AssertionError("unreachable")
 
     def evaluate(self, board: chess.Board, depth: int = config.DEFAULT_STOCKFISH_DEPTH) -> EngineEval:
         """Search ``board`` to ``depth`` and return the White-relative evaluation."""
         if depth < 1:
             raise ValueError(f"depth must be >= 1, got {depth}")
-        engine = self._require_engine()
-
-        try:
-            info = engine.analyse(board, chess.engine.Limit(depth=depth))
-        except (chess.engine.EngineError, chess.engine.EngineTerminatedError, TimeoutError) as exc:
-            raise EngineAnalysisError(f"Stockfish failed on {board.fen()}: {exc}") from exc
-
-        score = info.get("score")
+        infos = self._analyse(board, depth, multipv=1)
+        score = infos[0].get("score") if infos else None
         if score is None:
             raise EngineAnalysisError(f"Stockfish returned no score for {board.fen()}")
         return EngineEval.from_pov_score(score)
@@ -96,13 +123,8 @@ class StockfishEvaluator:
         legal_moves = list(board.legal_moves)
         if not legal_moves:
             raise EngineAnalysisError(f"No legal moves to analyse in {board.fen()}")
-        engine = self._require_engine()
         lines = multipv if multipv is not None else len(legal_moves)
-
-        try:
-            infos = engine.analyse(board, chess.engine.Limit(depth=depth), multipv=lines)
-        except (chess.engine.EngineError, chess.engine.EngineTerminatedError, TimeoutError) as exc:
-            raise EngineAnalysisError(f"Stockfish MultiPV failed on {board.fen()}: {exc}") from exc
+        infos = self._analyse(board, depth, multipv=lines)
 
         scored: Dict[chess.Move, EngineEval] = {}
         for info in infos:
@@ -150,3 +172,57 @@ class StockfishEvaluator:
             self.close()
         except Exception:
             pass
+
+
+class StockfishPool:
+    """Several Stockfish processes behind the interface of one, safe across threads.
+
+    Each call borrows an idle process and waits if there is none. A process that
+    dies is restarted by its own :class:`StockfishEvaluator`. The hash is split
+    between them, so a pool uses the memory of a single process.
+
+    Which process scores a position depends on timing, and each remembers what it
+    has searched, so scores can differ slightly between two identical runs.
+    """
+
+    def __init__(self, workers: int) -> None:
+        if workers < 1:
+            raise ValueError(f"workers must be >= 1, got {workers}")
+        self._idle: SimpleQueue[StockfishEvaluator] = SimpleQueue()
+        with ExitStack() as stack:  # closes the ones that started if a later one does not
+            for _ in range(workers):
+                self._idle.put(stack.enter_context(
+                    StockfishEvaluator(hash_mb=max(1, config.STOCKFISH_HASH_MB // workers))
+                ))
+            self._processes = stack.pop_all()
+
+    def _borrow(self, call: Callable[[StockfishEvaluator], _T]) -> _T:
+        stockfish = self._idle.get()
+        try:
+            return call(stockfish)
+        finally:
+            self._idle.put(stockfish)
+
+    def evaluate(self, board: chess.Board, depth: int = config.DEFAULT_STOCKFISH_DEPTH) -> EngineEval:
+        return self._borrow(lambda stockfish: stockfish.evaluate(board, depth))
+
+    def analyse_root_moves(
+        self,
+        board: chess.Board,
+        *,
+        depth: int = config.DEFAULT_STOCKFISH_DEPTH,
+        multipv: Optional[int] = None,
+    ) -> Dict[chess.Move, EngineEval]:
+        return self._borrow(
+            lambda stockfish: stockfish.analyse_root_moves(board, depth=depth, multipv=multipv)
+        )
+
+    def close(self) -> None:
+        """Terminate every process. Idempotent."""
+        self._processes.close()
+
+    def __enter__(self) -> StockfishPool:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()

@@ -231,3 +231,11 @@ def test_the_token_falls_back_to_dotenv_and_the_environment_wins(
     (tmp_path / ".env").unlink()
     with pytest.raises(RuntimeError):
         config.lichess_token()
+
+
+def test_castling_is_encoded_with_the_castling_rook_when_there_are_others() -> None:
+    for fen, uci, corner in (
+        ("r3k2r/8/8/8/3R4/8/8/4K2R w K - 0 1", "e1g1", chess.H1),
+        ("r3k2r/3r4/8/8/8/8/8/4K3 b kq - 0 1", "e8c8", chess.A8),
+    ):
+        assert polyglot_raw_move(chess.Board(fen), chess.Move.from_uci(uci)) & 0o77 == corner

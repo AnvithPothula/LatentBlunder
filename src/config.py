@@ -20,6 +20,14 @@ STOCKFISH_ENV_VAR: Final[str] = "STOCKFISH_PATH"
 DEFAULT_STOCKFISH_DEPTH: Final[int] = 12
 STOCKFISH_THREADS: Final[int] = 1
 STOCKFISH_HASH_MB: Final[int] = 128
+STOCKFISH_WORKERS: Final[int] = int(os.environ.get("STOCKFISH_WORKERS", "1"))
+"""Stockfish processes the Lichess bot scores replies across. 1 is one process,
+one position at a time. Raise it only up to the number of spare CPU cores.
+
+Measured on an Apple M4 with 4 processes, over 60 middlegames
+(``src.eval.search_profile --workers 4``): 2.3x on the default search, 1.7x at the
+arena's depths, 1.2x on the live human profile, which has few replies to share
+out, and nothing against bots, which get one root scan."""
 
 # --- Maia ------------------------------------------------------------------
 DEFAULT_MAIA_RATING: Final[int] = 1100
