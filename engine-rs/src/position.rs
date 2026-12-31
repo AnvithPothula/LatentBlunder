@@ -368,6 +368,9 @@ impl Position {
     pub fn halfmove_clock(&self) -> u32 {
         self.halfmove_clock
     }
+    pub fn piece_at(&self, square: Square) -> Option<Piece> {
+        self.board[square]
+    }
     pub fn color(&self, color: Color) -> Bitboard {
         self.by_color[color as usize]
     }
@@ -511,6 +514,31 @@ impl Position {
             self.board[target] = Some(captured);
         }
         self.castling = undo.castling;
+        self.en_passant = undo.en_passant;
+        self.halfmove_clock = undo.halfmove_clock;
+        self.hash = undo.hash;
+    }
+
+    /// Lets the other side move twice. For the search only: not legal chess.
+    pub fn pass(&mut self) -> Undo {
+        let undo = Undo {
+            captured: None,
+            castling: self.castling,
+            en_passant: self.en_passant.take(),
+            halfmove_clock: self.halfmove_clock,
+            hash: self.hash,
+        };
+        if let Some(square) = undo.en_passant {
+            self.hash ^= KEYS.en_passant_file[square % 8];
+        }
+        self.halfmove_clock = 0; // Nothing before a pass can be repeated after it.
+        self.side = !self.side;
+        self.hash ^= KEYS.black_to_move;
+        undo
+    }
+
+    pub fn unpass(&mut self, undo: Undo) {
+        self.side = !self.side;
         self.en_passant = undo.en_passant;
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
