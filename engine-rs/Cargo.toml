@@ -11,6 +11,8 @@ unsafe_code = "forbid"
 [profile.release]
 lto = true
 codegen-units = 1
+# A crash on any thread ends the program, so its caller notices at once.
+panic = "abort"
 
 # Perft counts hundreds of millions of positions: unusable unoptimised. The
 # debug assertions stay on, so the tests still check them.

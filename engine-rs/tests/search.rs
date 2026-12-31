@@ -44,10 +44,15 @@ fn finds_forced_mates_at_their_exact_distance() {
     ] {
         for fen in [fen.to_string(), mirrored(fen)] {
             let found = search(&fen, Limits::depth(8));
-            assert_eq!(found.score, MATE - (2 * moves - 1), "{fen}");
-            assert_eq!(found.line.len() as i32, 2 * moves - 1, "{fen}: {:?}", found.line);
+            assert_eq!(found.best().score, MATE - (2 * moves - 1), "{fen}");
+            assert_eq!(
+                found.best().moves.len() as i32,
+                2 * moves - 1,
+                "{fen}: {:?}",
+                found.best().moves
+            );
             if fen.contains(" w ") {
-                assert_eq!(found.line[0].to_string(), best);
+                assert_eq!(found.best().moves[0].to_string(), best);
             }
         }
     }
@@ -56,7 +61,7 @@ fn finds_forced_mates_at_their_exact_distance() {
 #[test]
 fn the_line_can_be_played() {
     let mut board = position(KIWIPETE);
-    let line = search(KIWIPETE, Limits::depth(7)).line;
+    let line = search(KIWIPETE, Limits::depth(7)).best().moves.clone();
     assert!(!line.is_empty());
     for played in line {
         assert!(legal_moves(&board).contains(&played), "{played}");
@@ -67,23 +72,23 @@ fn the_line_can_be_played() {
 #[test]
 fn finished_games_have_a_result_and_no_move() {
     let mated = search("8/8/8/8/8/5k2/6q1/7K w - - 0 1", Limits::depth(5));
-    assert_eq!((mated.score, mated.line.len()), (-MATE, 0));
+    assert_eq!((mated.best().score, mated.best().moves.len()), (-MATE, 0));
     let stalemated = search("7k/5Q2/8/6K1/8/8/8/8 b - - 0 1", Limits::depth(5));
-    assert_eq!((stalemated.score, stalemated.line.len()), (0, 0));
+    assert_eq!((stalemated.best().score, stalemated.best().moves.len()), (0, 0));
 }
 
 #[test]
 fn knows_draws_by_repetition_fifty_moves_and_material() {
     // A queen and rook down, with a perpetual check on e8 and h5.
     let saved = search("6k1/6p1/5p2/7Q/8/8/qr6/7K w - - 0 1", Limits::depth(8));
-    assert_eq!((saved.score, saved.line[0].to_string().as_str()), (0, "h5e8"));
+    assert_eq!((saved.best().score, saved.best().moves[0].to_string().as_str()), (0, "h5e8"));
 
     // Winning, but nothing can be captured or pushed before the count runs out.
     let late = search("7k/8/8/8/8/8/8/KQ6 w - - 99 90", Limits::depth(5));
-    assert_eq!(late.score, 0);
+    assert_eq!(late.best().score, 0);
 
     // The capture that leaves two bare kings.
-    assert_eq!(search("8/8/8/4k3/8/8/5q2/6K1 w - - 0 1", Limits::depth(4)).score, 0);
+    assert_eq!(search("8/8/8/4k3/8/8/5q2/6K1 w - - 0 1", Limits::depth(4)).best().score, 0);
 }
 
 #[test]
@@ -91,21 +96,21 @@ fn a_position_from_earlier_in_the_game_is_a_repetition() {
     let mut board = position("7k/8/8/8/3Q4/8/8/K7 b - - 10 40");
     board.make(find(&board, "h8h7"));
     let mut searcher = Searcher::new(4);
-    let fresh = searcher.search(&board, &[], Limits::depth(1), |_| ()).line[0];
+    let fresh = searcher.search(&board, &[], Limits::depth(1), |_| ()).best().moves[0];
 
     // Say the game has already been where that move leads: now it only draws.
     let mut after = board.clone();
     after.make(fresh);
     searcher.clear();
     let again = searcher.search(&board, &[after.hash()], Limits::depth(1), |_| ());
-    assert_ne!(again.line[0], fresh);
-    assert!(again.score > 500, "{}", again.score);
+    assert_ne!(again.best().moves[0], fresh);
+    assert!(again.best().score > 500, "{}", again.best().score);
 }
 
 #[test]
 fn stops_at_its_limits_but_always_has_a_move() {
     let starved = search(KIWIPETE, Limits { nodes: 1, ..Limits::depth(20) });
-    assert_eq!((starved.depth, starved.line.is_empty()), (1, false));
+    assert_eq!((starved.depth, starved.best().moves.is_empty()), (1, false));
 
     let capped = search(KIWIPETE, Limits { nodes: 20_000, ..Limits::depth(40) });
     assert!(capped.nodes < 21_000 && capped.depth > 1, "{} nodes", capped.nodes);

@@ -3,11 +3,13 @@
 //! Scores are for the side to move. A mate found `n` half-moves away is
 //! `MATE - n`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::bitboard::{Square, squares};
 use crate::eval::{evaluate, in_stockfish_units, is_dead_draw, worth};
-use crate::movegen::{MoveList, legal_moves};
+use crate::movegen::legal_moves;
 use crate::position::{Color, Move, Piece, Position, Undo};
 
 pub const MATE: i32 = 30_000;
@@ -16,29 +18,47 @@ pub const MATE_FOUND: i32 = MATE - 1_000;
 const INFINITE: i32 = MATE + 1;
 const MAX_PLY: usize = 100;
 
-/// When to stop. The first depth always finishes, so there is always a move.
-#[derive(Clone, Copy, Debug)]
+/// What to look at, and when to stop. The first depth always finishes, so there
+/// is always a move.
+#[derive(Clone, Debug)]
 pub struct Limits {
     pub depth: u32,
     pub nodes: u64,
     pub deadline: Option<Instant>,
+    /// How many first moves to report, each with its own line.
+    pub lines: usize,
+    /// The only first moves to consider. Empty means all of them.
+    pub only: Vec<Move>,
 }
 
 impl Limits {
     pub fn depth(depth: u32) -> Limits {
-        Limits { depth, nodes: u64::MAX, deadline: None }
+        Limits { depth, nodes: u64::MAX, deadline: None, lines: 1, only: Vec::new() }
     }
+}
+
+/// Best play for both sides after one first move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    /// Stockfish's centipawns, or a mate.
+    pub score: i32,
+    /// Empty only if the game is already over.
+    pub moves: Vec<Move>,
 }
 
 /// The deepest finished search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
-    /// Stockfish's centipawns, or a mate.
-    pub score: i32,
     pub depth: u32,
     pub nodes: u64,
-    /// Best play for both sides. Empty only if the game is already over.
-    pub line: Vec<Move>,
+    /// Best first, and never empty.
+    pub lines: Vec<Line>,
+}
+
+impl Report {
+    pub fn best(&self) -> &Line {
+        &self.lines[0]
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -71,8 +91,12 @@ pub struct Searcher {
     played: Vec<u64>,
     /// The best line from each ply.
     lines: Vec<Vec<Move>>,
+    /// First moves this pass may choose from.
+    roots: Vec<Move>,
     limits: Limits,
     nodes: u64,
+    /// Set from another thread to end the search early.
+    pub stop: Arc<AtomicBool>,
     /// A first depth is done, so the limits apply.
     may_stop: bool,
     stopped: bool,
@@ -97,8 +121,10 @@ impl Searcher {
             history: vec![[[0; 64]; 64]; 2],
             played: Vec::new(),
             lines: vec![Vec::new(); MAX_PLY + 2],
+            roots: Vec::new(),
             limits: Limits::depth(1),
             nodes: 0,
+            stop: Arc::default(),
             may_stop: false,
             stopped: false,
         }
@@ -126,20 +152,38 @@ impl Searcher {
         self.nodes = 0;
         self.may_stop = false;
         self.stopped = false;
-        self.lines[0].clear();
-        let mut best = Report { score: 0, depth: 0, nodes: 0, line: Vec::new() };
-        for depth in 1..=limits.depth.clamp(1, MAX_PLY as u32 / 2) {
-            let score = self.look(depth as i32, 0, -INFINITE, INFINITE, false);
+        let mut allowed = legal_moves(position).to_vec();
+        if !self.limits.only.is_empty() {
+            allowed.retain(|played| self.limits.only.contains(played));
+        }
+        // At least one pass, which finds the result of a finished game.
+        let wanted = self.limits.lines.clamp(1, allowed.len().max(1));
+        let mut best = Report { depth: 0, nodes: 0, lines: Vec::new() };
+        for depth in 1..=self.limits.depth.clamp(1, MAX_PLY as u32 / 2) {
+            let mut lines: Vec<Line> = Vec::new();
+            for index in 0..wanted {
+                // Each pass leaves out the moves already reported.
+                self.roots.clone_from(&allowed);
+                self.roots.retain(|played| lines.iter().all(|line| line.moves[0] != *played));
+                self.lines[0] = best.lines.get(index).map_or(Vec::new(), |line| line.moves.clone());
+                let score = self.look(depth as i32, 0, -INFINITE, INFINITE, false);
+                if self.stopped {
+                    break;
+                }
+                let mate = score.abs() > MATE_FOUND;
+                let score = if mate { score } else { in_stockfish_units(score) };
+                lines.push(Line { score, moves: self.lines[0].clone() });
+            }
             if self.stopped {
                 break;
             }
-            let mate = score.abs() > MATE_FOUND;
-            let score = if mate { score } else { in_stockfish_units(score) };
-            best = Report { score, depth, nodes: self.nodes, line: self.lines[0].clone() };
+            lines.sort_by_key(|line| -line.score); // Stable, so ties keep their order.
+            best = Report { depth, nodes: self.nodes, lines };
             each_depth(&best);
             self.may_stop = true;
-            // Nothing deeper can beat a mate this near, or change a finished game.
-            if best.line.is_empty() || MATE - score.abs() <= depth as i32 {
+            // Nothing deeper can beat mates this near, or change a finished game.
+            let settled = |line: &Line| MATE - line.score.abs() <= depth as i32;
+            if allowed.is_empty() || best.lines.iter().all(settled) {
                 break;
             }
         }
@@ -166,7 +210,10 @@ impl Searcher {
     }
 
     fn out_of_time(&mut self) -> bool {
-        let late = || self.limits.deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let late = || {
+            self.stop.load(Ordering::Relaxed)
+                || self.limits.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        };
         self.stopped |= self.may_stop
             && (self.nodes >= self.limits.nodes || self.nodes.is_multiple_of(1024) && late());
         self.stopped
@@ -239,7 +286,8 @@ impl Searcher {
             }
         }
 
-        let moves = legal_moves(&self.position);
+        let every = legal_moves(&self.position);
+        let moves: &[Move] = if ply == 0 { &self.roots } else { &every };
         if moves.is_empty() {
             self.lines[ply].clear();
             return if in_check { ply as i32 - MATE } else { 0 };
@@ -253,10 +301,11 @@ impl Searcher {
             || if ply == 0 { self.lines[0].first().copied() } else { None },
             |entry| Some(entry.best),
         );
-        let mut order = self.order(&moves, first.unwrap_or_default(), ply);
+        let count = moves.len();
+        let mut order = self.order(moves, first.unwrap_or_default(), ply);
         let side = self.position.side() as usize;
         let (floor, mut best, mut best_move) = (alpha, -INFINITE, moves[0]);
-        for index in 0..moves.len() {
+        for index in 0..count {
             let (played, rank) = next_best(&mut order, index);
             let quiet = !self.is_tactical(played);
             // Near the end of a side line, a quiet move cannot win back this
@@ -319,7 +368,10 @@ impl Searcher {
             Bound::AtMost
         };
         let score = to_table(best, ply);
-        self.table[slot] = Entry { hash, best: best_move, score, depth: depth as i8, bound };
+        // With first moves left out, this is not the position's own score.
+        if count == every.len() {
+            self.table[slot] = Entry { hash, best: best_move, score, depth: depth as i8, bound };
+        }
         best
     }
 
@@ -385,7 +437,7 @@ impl Searcher {
     }
 
     /// Ranks moves so that the likely best are tried first.
-    fn order(&self, moves: &MoveList, first: Move, ply: usize) -> Vec<(Move, i32)> {
+    fn order(&self, moves: &[Move], first: Move, ply: usize) -> Vec<(Move, i32)> {
         let side = self.position.side() as usize;
         let rank = |played: Move| {
             if played == first {

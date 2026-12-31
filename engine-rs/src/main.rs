@@ -1,17 +1,35 @@
+//! `engine-rs`: speaks UCI, for chess programs to run.
+//! `engine-rs batch [THREADS]`: scores many positions at once.
 //! `engine-rs perft DEPTH [FEN]`: positions after each move, then the total.
 //! `engine-rs search DEPTH [FEN]`: the best line at each depth.
 
+use std::io::{stdin, stdout};
 use std::process::ExitCode;
+use std::thread::available_parallelism;
 use std::time::Instant;
 
+use engine_rs::batch;
 use engine_rs::movegen::{legal_moves, perft};
-use engine_rs::position::{Move, Position};
-use engine_rs::search::{Limits, MATE, MATE_FOUND, Searcher};
+use engine_rs::position::Position;
+use engine_rs::search::{Limits, Searcher};
+use engine_rs::uci::{self, moves_text, score_text};
 
 const TABLE_MEGABYTES: usize = 64;
 
 fn run(arguments: &[String]) -> Result<(), String> {
-    let usage = "usage: engine-rs perft|search DEPTH [FEN]";
+    let usage = "usage: engine-rs [batch [THREADS] | perft DEPTH [FEN] | search DEPTH [FEN]]";
+    match arguments {
+        [] => return uci::run(stdin().lock()),
+        [command] if command == "batch" => {
+            let threads = available_parallelism().map_or(1, usize::from);
+            return batch::run(stdin().lock(), stdout().lock(), threads);
+        }
+        [command, threads] if command == "batch" => {
+            let threads = threads.parse().ok().filter(|threads| (1..=256).contains(threads));
+            return batch::run(stdin().lock(), stdout().lock(), threads.ok_or(usage)?);
+        }
+        _ => {}
+    }
     let [command, depth, fen @ ..] = arguments else {
         return Err(usage.into());
     };
@@ -43,19 +61,13 @@ fn count(mut position: Position, depth: u32) {
 fn look_ahead(position: &Position, depth: u32) {
     let started = Instant::now();
     Searcher::new(TABLE_MEGABYTES).search(position, &[], Limits::depth(depth), |found| {
-        let score = if found.score.abs() > MATE_FOUND {
-            let moves = (MATE - found.score.abs() + 1) / 2;
-            format!("mate {}", moves * found.score.signum())
-        } else {
-            format!("{:+}", found.score)
-        };
-        let line: Vec<String> = found.line.iter().map(Move::to_string).collect();
-        let milliseconds = started.elapsed().as_millis();
         println!(
-            "depth {} score {score} nodes {} ms {milliseconds} line {}",
+            "depth {} score {} nodes {} ms {} line {}",
             found.depth,
+            score_text(found.best().score),
             found.nodes,
-            line.join(" ")
+            started.elapsed().as_millis(),
+            moves_text(&found.best().moves)
         );
     });
 }
