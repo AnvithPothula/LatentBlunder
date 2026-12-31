@@ -112,43 +112,70 @@ HUMAN_PLAY: Final[Mapping[str, Any]] = {
     "safety_threshold": 350,
     "gambit_lambda": 1.0,
     "gambit_floor": 600,
-    "narrow_path_weight": 30.0,
+    "narrow_path_weight": 5.0,
     "winning_margin": 10_000,
-    "moves_considered": 1.7,
+    "moves_considered": 2.0,
     "strength_edge": 0,
+    "rethink_margin": 100,
+    "sacrifice_limit": 200,
+    "score_cap": 1000,
 }
-"""How the bot plays humans: it thinks of one or two moves a player at their level would,
+"""How the bot plays humans: it thinks of two moves a player at their level would,
 and gambles on whichever is likelier to go wrong for them.
 
 - A loose floor (-350cp, sliding to -600 when the expected payout is large): the
   odds bots perform at 2000-2700 against humans from positions a queen down, so
   objective soundness is not what beats humans.
-- The quiet narrow-path term on: in August 2026 human games, quiet positions
-  with two or fewer safe replies were blundered 22% of the time against 3%.
+- The quiet narrow-path term on, but only to settle close calls: in August 2026
+  human games, quiet positions with two or fewer safe replies were blundered 22% of
+  the time against 3%. At its old weight of 30 it was worth up to 240cp and never
+  went to captures, so in live game Gy6PqcCi it ranked 14...a5, which lost three
+  pawns, above the sound 14...Nxd4. It made the openings reckless.
+- It thinks again while every idea gives away over 100cp, and never pays over
+  200cp for a gamble. On 105 positions, with the lower narrow-path weight, moves
+  that lost 300cp went from 5.0% to 0.5%, and 100cp from 26% to 9%. Played on for
+  four moves against Maia at 1700 it gave away 101cp, not 239, and ended 115cp
+  (+/- 30) better off.
 - Won positions must stay won (+300), but need not stay within 200cp of the best
   move, so traps are still set while winning. Against bots the full rule holds:
   engines do not fall for them, and that cost five won games.
-- Beatable, at the opponent's level: full games against Maia-3 with the opening
-  books and simulated clocks, 150 in all: 0.89 at 15+10, 0.87 at 3+0 (+/- 0.04).
-  ``moves_considered`` is the strength dial, and the bridge turns it down with
-  the clock. Two ideas on every move scored 0.95, and searching on until one was
-  safe up to 0.99, both too strong; one idea scored 0.43 and hardly ever gambled.
+- ``moves_considered`` is the strength dial, and the bridge turns it down with
+  the clock. Full games against Maia-3 with the opening books and simulated
+  clocks, 150 in all: 0.95 at both 15+10 and 3+0 (+/- 0.02). At 1.7 ideas the same
+  games scored 0.88, but live game Bk3luVTi was lost to three moves compared to
+  nothing. One idea scored 0.43; searching on until one was safe, up to 0.99.
 
 Never weaker by losing on purpose: Lichess flags bots that throw games."""
 
+HUMAN_CHECK_DEPTH: Final[int] = 10
+"""How deep it checks its own ideas, so that it does not blunder."""
+
 HUMAN_DEPTH: Final[int] = 6
-"""Search depth cap against humans, so the bot is not simply out-calculating
+"""Depth cap for scoring the opponent's replies, so the bot is not simply out-calculating
 them. Measured against maia3@1900, 300 games per arm: the cap made the
 opponent blunder more, 11.74% -> 13.48% of moves (+3.2 sigma against the
 uncapped human profile), while the score dropped only 0.997 -> 0.990. The arena
 cannot say how much weaker that is against people; Maia 1900 loses to either."""
 
 
-def for_humans(config: SearchConfig) -> SearchConfig:
-    """``config`` with the human profile applied and its depth capped."""
+def boldness(opponent_rating: int) -> float:
+    """How far to bet on this opponent slipping: 1.4 at 1000, 1 at 1500, 0.6 at 2000.
+
+    Maia already predicts more mistakes from weaker players, but that alone did not
+    make the bot gamble more on them: 30% of its moves at 1100 and at 1900. With
+    this it is 36% and 25%, over 50 games each, at no cost in score."""
+    return min(1.5, max(0.5, 1.0 + (1500 - opponent_rating) / 1250))
+
+
+def for_humans(config: SearchConfig, opponent_rating: int = 1500) -> SearchConfig:
+    """``config`` with the human profile applied, gambling scaled to the opponent,
+    and its depth capped."""
+    bold = boldness(opponent_rating)
+    scaled = {dial: bold * HUMAN_PLAY[dial] for dial in ("gambit_lambda", "narrow_path_weight")}
+    scaled["sacrifice_limit"] = round(bold * HUMAN_PLAY["sacrifice_limit"])
     return replace(
-        config, **HUMAN_PLAY,
-        root_depth=min(config.root_depth, HUMAN_DEPTH),
+        config, **{**HUMAN_PLAY, **scaled}, gamble_weight=bold,
+        root_depth=min(config.root_depth, HUMAN_CHECK_DEPTH),
         leaf_depth=min(config.leaf_depth, HUMAN_DEPTH),
     )
 
@@ -161,7 +188,7 @@ PSYCH: Final[BotSpec] = BotSpec(
 
 PSYCH_CAPPED: Final[BotSpec] = BotSpec(
     name="psych-capped",
-    description="The human profile as played live: looser floor, narrow paths, depth 6.",
+    description="The human profile as played live: looser floor, capped depth.",
     search=for_humans(ARENA_SEARCH),
 )
 

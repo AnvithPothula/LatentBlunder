@@ -298,6 +298,10 @@ class SearchConfig:
     25 are both an easy position. Bounding it at the top is what makes one
     MultiPV-8 scan enough -- unlike beta, which needs the tail."""
 
+    gamble_weight: float = 1.0
+    """How much an expected human mistake counts when ranking moves. At 1 a move is
+    worth its expected result; at 0, only what it is worth against best play."""
+
     moves_considered: float = 0.0
     """How many moves the bot notices, drawn from Maia's policy for a player
     ``strength_edge`` above the opponent. It plays the best trap among those, so
@@ -307,6 +311,29 @@ class SearchConfig:
 
     strength_edge: int = 200
     """Rating points above the opponent that ``moves_considered`` draws from."""
+
+    rethink_margin: int = 0
+    """With ``moves_considered``: when every idea so far gives away more than this
+    many centipawns of what the position is worth, keep thinking of others. It
+    stops at the first that does not, which need not be a good move. Zero is off."""
+
+    sacrifice_limit: int = 0
+    """The most a gamble may cost, in centipawns, next to the soundest idea it
+    thought of. Zero is no limit."""
+
+    plan_moves: int = 0
+    """How many of its own further moves a trap is followed for, down the replies
+    the opponent is likely to choose. Zero stops after their first reply."""
+
+    plan_chance: float = 0.1
+    """Lines less likely than this are not followed further."""
+
+    plan_ideas: int = 3
+    """Follow-ups tried at each step of a plan."""
+
+    score_cap: int = 0
+    """Scores past this count as barely better when averaged over replies, so a 5%
+    chance of mate is not worth five pawns. Zero is off."""
 
     mode: EngineMode = EngineMode.OPPONENT_HUMAN
     """Set per move by the bridge from the opponent's Lichess title."""
@@ -333,6 +360,8 @@ class SearchConfig:
         if self.narrow_path_weight < 0.0 or self.safe_reply_margin < 0 or self.safe_reply_cap < 1:
             raise ValueError("narrow_path_weight and safe_reply_margin must be non-negative, "
                              "safe_reply_cap >= 1")
+        if self.gamble_weight < 0:
+            raise ValueError("gamble_weight must be non-negative")
         if self.moves_considered and self.moves_considered < 1.0:
             raise ValueError("moves_considered must be zero (off) or at least 1")
         if self.root_margin < 0:

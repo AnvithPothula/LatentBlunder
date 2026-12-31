@@ -27,7 +27,7 @@ from src.types import SearchConfig
 
 __all__ = [
     "AdaptivePacingController", "Cadence", "ClockValue", "SearchProfile", "TimeManager",
-    "DEFAULT_PROFILES", "clock_seconds", "ideas_for",
+    "DEFAULT_PROFILES", "clock_seconds", "ideas_for", "plan_for",
 ]
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,12 @@ def ideas_for(budget: float, unhurried: float) -> float:
     """``moves_considered`` for this much time: ``unhurried`` ideas when there is
     plenty, shrinking to one, the first instinct, as the clock runs out."""
     return 1.0 + (unhurried - 1.0) * min(1.0, max(0.0, budget) / UNHURRIED_SECONDS)
+
+
+def plan_for(budget: float) -> int:
+    """``plan_moves`` for this much time. On an Apple M4 two moves took 1.7s on average
+    and 6.5s at worst, and one took 0.7s and 2.8s, with other work running."""
+    return 2 if budget >= 12.0 else 1 if budget >= 5.0 else 0
 
 
 def clock_seconds(value: ClockValue) -> float:

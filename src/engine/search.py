@@ -26,7 +26,8 @@ One search does:
    distribution, which is pruned (``min_reply_probability``, ``target_reply_mass``,
    ``max_replies``) and renormalised.
 3. **Expectimax.** Each retained reply is scored by Stockfish; utility is the
-   probability-weighted mean.
+   probability-weighted mean. With ``plan_moves`` the likely lines are played on for
+   several more moves first, so a trap can pay off later than the next reply.
 4. **Safety filter.** A candidate is discarded when either its worst retained
    human reply *or* its objective value against best defence drops the bot below
    ``-safety_threshold``, regardless of how attractive its utility is.
@@ -216,6 +217,14 @@ def count_safe(ranked: Sequence[Tuple[chess.Move, int]], margin: int) -> int:
     return sum(1 for _move, centipawns in ranked if best - centipawns <= margin)
 
 
+def tempered(score: float, cap: int) -> float:
+    """``score`` squashed past ``cap``, keeping the order: a mate still beats a won
+    position, and a quick mate a slow one."""
+    if not cap or abs(score) <= cap:
+        return score
+    return math.copysign(cap + (abs(score) - cap) / 100.0, score)
+
+
 def gambit_floor(
     utility: float, objective_score: int, settings: SearchConfig
 ) -> Tuple[int, bool]:
@@ -251,8 +260,10 @@ def selection_score(candidate: CandidateStats, settings: SearchConfig) -> float:
     ``blunder_trap_delta`` keep meaning what they always did; the danger terms
     enter here, at selection time, weighted in centipawns.
     """
+    objective = tempered(candidate.objective_score, settings.score_cap)
     return (
-        candidate.expected_utility
+        objective
+        + settings.gamble_weight * (candidate.expected_utility - objective)
         + settings.beta_weight * candidate.beta
         + settings.blunder_mass_weight * candidate.blunder_mass
         - settings.narrow_path_weight * candidate.safe_replies
@@ -544,7 +555,8 @@ class AdversarialSearcher:
         With ``moves_considered`` set the scan covers only the moves a human near
         the opponent's level would notice, and "best" means best of those. No
         move is drawn twice, so two ideas are always two different moves. One that
-        allows mate in one is dropped for the next idea, unless they all do.
+        allows mate in one is dropped for the next idea, unless they all do. While
+        every idea gives away more than ``rethink_margin`` it thinks of another.
         """
         if settings.moves_considered:
             policy = self.human_model.predict_move_probabilities(
@@ -555,13 +567,17 @@ class AdversarialSearcher:
             unseen = {move: chance for move, chance in policy.items() if chance > 0}
             seen: Dict[chess.Move, int] = {}
             allows_mate: Dict[chess.Move, int] = {}
-            while unseen and len(seen) < looks:
+            enough = -engine_config.MATE_SCORE_CP
+            if settings.rethink_margin:
+                worth = self._evaluate_bot(board, bot_color, settings.root_depth)
+                enough = min(worth, settings.winning_threshold * 2) - settings.rethink_margin
+            while unseen and (len(seen) < looks or max(seen.values()) < enough):
                 (move,) = self._rng.choices(list(unseen), weights=list(unseen.values()))
                 del unseen[move]
                 board.push(move)
                 try:
                     if self._find_mate_in_one(board) is None:
-                        seen[move] = self._evaluate_bot(board, bot_color, settings.leaf_depth)
+                        seen[move] = self._evaluate_bot(board, bot_color, settings.root_depth)
                     else:
                         allows_mate[move] = -engine_config.MATE_SCORE_CP
                 finally:
@@ -602,6 +618,8 @@ class AdversarialSearcher:
         if settings.moves_considered:
             # Everything noticed gets thought about: the margin would let
             # Stockfish rule a risky move out before its payoff is known.
+            if settings.sacrifice_limit:
+                ranked = [m for m in ranked if scores[m] >= scores[best_move] - settings.sacrifice_limit]
             return ranked
         candidates = [move for move in ranked if scores[move] >= floor][: settings.max_candidates]
         if self.proposer is None or board is None:
@@ -668,7 +686,9 @@ class AdversarialSearcher:
 
             # Objective floor: what this move is worth against best defence, not
             # against likely defence. Independent of the opponent model.
-            objective_score = self._evaluate_bot(board, bot_color, settings.leaf_depth)
+            shallow = objective_score = self._evaluate_bot(board, bot_color, settings.leaf_depth)
+            if settings.moves_considered:
+                objective_score = self._evaluate_bot(board, bot_color, settings.root_depth)
 
             replies = truncate_distribution(
                 self.human_model.predict_move_probabilities(board),
@@ -711,11 +731,21 @@ class AdversarialSearcher:
             map_replies = self._reply_threads.map if self._reply_threads else map
             scores = map_replies(score_reply, replies.probabilities)
             for (reply, probability), score in zip(replies.probabilities.items(), scores):
-                utility += probability * score
+                value = tempered(score, settings.score_cap)
+                if settings.plan_moves and probability >= settings.plan_chance:
+                    after = board.copy()
+                    after.push(reply)
+                    value = self._follow_plan(
+                        after, value, bot_color, settings, probability, settings.plan_moves
+                    )
+                utility += probability * value
                 worst = min(worst, score)
                 if reply in scan.blunders:
                     blunder_mass += probability
                 predicted.append(PredictedReply(reply, probability, score))
+            # The replies were scored at the shallow depth. What the deeper look at
+            # this move found applies to them too: it is not the opponent's mistake.
+            utility += tempered(objective_score, settings.score_cap) - tempered(shallow, settings.score_cap)
         finally:
             board.pop()
 
@@ -727,6 +757,49 @@ class AdversarialSearcher:
             ),
             len(predicted) + 1,  # + the objective-floor evaluation
         )
+
+    def _follow_plan(
+        self, board: chess.Board, value: float, bot_color: chess.Color,
+        settings: SearchConfig, chance: float, moves: int,
+    ) -> float:
+        """What ``board``, scored ``value`` with the bot to move, is worth when the
+        bot plays on for ``moves`` more moves against an opponent who keeps replying
+        like a human. Never less than ``value``: a plan is only followed if it pays.
+        """
+        if self._terminal_bot_score(board, bot_color) is not None:
+            return value
+        lines = self.evaluator.analyse_root_moves(
+            board, depth=settings.leaf_depth, multipv=settings.plan_ideas
+        )
+        scores = {move: self._to_bot(line.centipawns, bot_color) for move, line in lines.items()}
+        soundest = max(scores.values())
+        for move, score in scores.items():
+            if score < soundest - settings.root_margin:
+                continue
+            board.push(move)
+            if self._terminal_bot_score(board, bot_color) is not None:
+                expected = tempered(score, settings.score_cap)
+            else:
+                expected = 0.0
+                replies = truncate_distribution(
+                    self.human_model.predict_move_probabilities(board),
+                    min_probability=settings.min_reply_probability,
+                    target_mass=settings.target_reply_mass, max_replies=settings.max_replies,
+                )
+                for reply, probability in replies.probabilities.items():
+                    board.push(reply)
+                    after = tempered(
+                        self._evaluate_bot(board, bot_color, settings.leaf_depth), settings.score_cap
+                    )
+                    if moves > 1 and chance * probability >= settings.plan_chance:
+                        after = self._follow_plan(
+                            board, after, bot_color, settings, chance * probability, moves - 1
+                        )
+                    expected += probability * after
+                    board.pop()
+            board.pop()
+            value = max(value, expected)
+        return value
 
     @staticmethod
     def _build_stats(
@@ -755,7 +828,7 @@ class AdversarialSearcher:
             expected_utility=utility,
             worst_case=worst,
             objective_score=objective_score,
-            blunder_trap_delta=utility - objective_score,
+            blunder_trap_delta=utility - tempered(objective_score, settings.score_cap),
             is_gambit=is_gambit,
             floor_used=floor,
             beta=beta,

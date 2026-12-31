@@ -45,7 +45,8 @@ from src.engine.book import OpeningBook
 from src.engine.bot_factory import SKEW, STANDARD, build_book, for_humans
 from src.engine.policy_generator import load_proposer
 from src.engine.search import AdversarialSearcher, TerminalPositionError
-from src.lichess.time_manager import AdaptivePacingController, Cadence, TimeManager, clock_seconds, ideas_for
+from src.lichess.notes import LichessNotes, NotesApi, describe_game, rating_adjustment
+from src.lichess.time_manager import AdaptivePacingController, Cadence, TimeManager, clock_seconds, ideas_for, plan_for
 from src.types import EngineMode, MoveSource, SearchConfig
 
 __all__ = ["BotConfig", "LichessBot", "LichessClient", "RatingAdaptiveModel", "main"]
@@ -108,6 +109,11 @@ sending keep-alives for ten minutes but no game updates, until the server
 reset it with the bot's clock at zero. tq8SjaTx and wczLemzW were the same."""
 
 _STREAM_END: Final[object] = object()
+
+DRAWN_STATUSES: Final[frozenset[str]] = frozenset(
+    {"draw", "stalemate", "outoftime", "insufficientMaterialClaim"}
+)
+"""Endings that are draws when Lichess names no winner. An aborted game is not."""
 
 GAME_STREAM_ATTEMPTS: Final[int] = 8
 """Consecutive failed connections to one game's stream before giving it up. The game goes on on
@@ -230,7 +236,11 @@ class GameSession:
     board: chess.Board
     opponent_name: str
     opponent_rating: int
+    """What the bot plays them as: their rating, adjusted by its notes on them."""
+
     maia_rating: int
+    opponent_id: str = ""
+    listed_rating: int = 0
     moves_played: int = field(default=0)
     arm: str = ""
     front_book_moves: int = 0
@@ -258,10 +268,13 @@ class LichessBot:
         books: Optional[Mapping[str, OpeningBook]] = None,
         rng: Optional[random.Random] = None,
         pacing: Optional[AdaptivePacingController] = None,
+        notes: Optional[NotesApi] = None,
     ) -> None:
         self.client = client
         self.pacing = pacing if pacing is not None else AdaptivePacingController()
         self.searcher = searcher
+        self.notes = notes
+        """Where past games against a player are remembered. ``None`` forgets them."""
         self.books = books
         """Arm name to book. ``None`` keeps whatever book the searcher was given."""
         self._rng = rng if rng is not None else random.Random()
@@ -613,7 +626,12 @@ class LichessBot:
         my_color = chess.WHITE if str(white.get("id", "")).lower() == self.bot_id else chess.BLACK
         opponent = black if my_color == chess.WHITE else white
         opponent_name = str(opponent.get("name") or opponent.get("id") or "anonymous")
-        opponent_rating = _rating_of(opponent)
+        opponent_id = str(opponent.get("id") or "")
+        opponent_bot = opponent.get("title") == "BOT"
+        listed_rating = _rating_of(opponent)
+        opponent_rating = listed_rating
+        if not opponent_bot:
+            opponent_rating += self._remembered_adjustment(game_id, opponent_id)
 
         initial_fen = str(event.get("initialFen") or STARTING_POSITION)
         board = chess.Board() if initial_fen == STARTING_POSITION else chess.Board(initial_fen)
@@ -629,7 +647,6 @@ class LichessBot:
             logger.error("game %s: could not model rating %d (%s), keeping %d",
                          game_id, maia_rating, exc, self.human_model.rating)
             maia_rating = self.human_model.rating
-        opponent_bot = opponent.get("title") == "BOT"
         arm = ""
         if self.books and opponent_bot and self.config.psychological:
             # No trap gambits against engines; the repertoire is engine-equal.
@@ -660,9 +677,9 @@ class LichessBot:
         self._record({
             "event": "start", "game": game_id, "arm": arm, "at": int(time.time()),
             "colour": "white" if my_color == chess.WHITE else "black",
-            "rating": opponent_rating, "speed": str(event.get("speed", "")),
+            "rating": listed_rating, "played_as": opponent_rating, "speed": str(event.get("speed", "")),
             "rated": bool(event.get("rated", False)),
-            "opponent_bot": opponent.get("title") == "BOT",
+            "opponent_bot": opponent_bot,
         })
         return GameSession(
             arm=arm,
@@ -674,7 +691,37 @@ class LichessBot:
             opponent_name=opponent_name,
             opponent_rating=opponent_rating,
             maia_rating=maia_rating,
+            opponent_id=opponent_id,
+            listed_rating=listed_rating,
         )
+
+    def _remembered_adjustment(self, game_id: str, opponent_id: str) -> int:
+        """Rating points to add for past games. Zero if there are none to read."""
+        notes = self.notes
+        if notes is None or not opponent_id:
+            return 0
+        found: List[str] = []
+        self._call_api("reading notes", lambda: found.extend(notes.read(opponent_id)))
+        adjustment = rating_adjustment(found)
+        if adjustment:
+            logger.info("game %s: playing them %+d points from their rating, going by past games",
+                        game_id, adjustment)
+        return adjustment
+
+    def _remember(self, session: GameSession, status: str, winner: str) -> None:
+        """Note how the game went, for next time."""
+        notes = self.notes
+        if notes is None or session.opponent_bot or not session.opponent_id:
+            return
+        colour = "white" if session.my_color == chess.WHITE else "black"
+        if winner:
+            result = "won" if winner == colour else "lost"
+        elif status in DRAWN_STATUSES:
+            result = "drew"
+        else:
+            return
+        text = describe_game(result, colour, status, session.listed_rating, session.game_id)
+        self._call_api("writing a note", lambda: notes.add(session.opponent_id, text))
 
     def _advance(self, session: GameSession, state: Mapping[str, Any]) -> bool:
         """Apply one game state. Returns ``False`` once the game is over."""
@@ -694,6 +741,7 @@ class LichessBot:
                 "plies": session.moves_played, "front_book_moves": session.front_book_moves,
                 "cadence": session.cadence,
             })
+            self._remember(session, status, str(state.get("winner", "")))
             return False
         # Over by the rules, not merely claimable: python-chess calls a draw
         # claimable when the *next* move would repeat a third time, which
@@ -725,10 +773,13 @@ class LichessBot:
         if session.opponent_bot:
             search_config = replace(search_config, mode=EngineMode.OPPONENT_BOT)
         elif self.config.psychological:
-            search_config = for_humans(search_config)
+            search_config = for_humans(search_config, session.opponent_rating)
             budget = self.time_manager.budget_seconds(own_clock, increment)
             search_config = replace(
-                search_config, moves_considered=ideas_for(budget, search_config.moves_considered)
+                search_config, moves_considered=ideas_for(budget, search_config.moves_considered),
+                # In their time scramble a slow answer is a gift, however good.
+                plan_moves=0 if 0 < their_clock < self.pacing.opponent_scramble_seconds
+                else plan_for(budget),
             )
             if 0 < their_clock < LOW_CLOCK_SECONDS:
                 search_config = replace(
@@ -962,6 +1013,8 @@ def main() -> int:
                         help="Move as soon as the search finishes, against humans too.")
     parser.add_argument("--no-psych", action="store_true",
                         help="Play humans with the same conservative search as bots.")
+    parser.add_argument("--no-notes", action="store_true",
+                        help="Do not read or write private Lichess notes about human opponents.")
     parser.add_argument("--arena", default=None,
                         help="Join this Arena on start. Only Arenas created with bots allowed "
                              "admit BOT accounts, and the token needs the tournament:write scope.")
@@ -1024,6 +1077,7 @@ def main() -> int:
             maia,
             config=config,
             books=books,
+            notes=None if args.no_notes else LichessNotes(session),
         )
         if args.arena and not bot._call_api(
             "join arena", lambda: client.tournaments.join_arena(args.arena)

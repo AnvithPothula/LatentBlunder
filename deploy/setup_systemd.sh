@@ -29,12 +29,6 @@ if [ -z "${DOCKER}" ]; then
   echo "Docker is not installed: https://docs.docker.com/engine/install/" >&2
   exit 1
 fi
-for needed in models/trap_policy.pth src/engine/books/repertoire.bin src/engine/books/standard.bin; do
-  if [ ! -f "${REPO}/${needed}" ]; then
-    echo "missing ${REPO}/${needed} (the .pth weights are not in git; copy them over)" >&2
-    exit 1
-  fi
-done
 
 install -d -m 0700 "/etc/${NAME}"
 if [ ! -s "${ENV_FILE}" ]; then

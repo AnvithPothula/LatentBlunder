@@ -56,7 +56,6 @@ COPY --from=build /usr/local/bin/stockfish /usr/local/bin/stockfish
 RUN useradd --create-home --uid 10001 bot
 WORKDIR /app
 COPY src/ src/
-COPY models/*.pth models/
 RUN mkdir -p build && chown bot:bot build && chmod -R a+rX /opt/hf
 USER bot
 
@@ -66,5 +65,3 @@ VOLUME /app/build
 # The bridge shuts down cleanly on Ctrl-C; SIGTERM would kill it mid-sentence.
 STOPSIGNAL SIGINT
 ENTRYPOINT ["python", "-m", "src.lichess.bot"]
-CMD ["--allow-bots", "--challenge-bots", "--min-rating", "0", "--max-rating", "4000", \
-     "--speeds", "blitz", "rapid", "classical"]

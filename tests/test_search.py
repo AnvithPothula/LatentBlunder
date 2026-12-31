@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import time
 from threading import Barrier
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -31,7 +32,9 @@ from src.engine.search import (
     TerminalPositionError, truncate_distribution,
 )
 from src.engine.stockfish import StockfishEvaluator, StockfishPool
-from src.types import CandidateStats, EngineEval, MoveDistribution, SearchConfig, win_probability
+from src.types import (
+    CandidateStats, EngineEval, MoveDistribution, SearchConfig, SearchResult, win_probability,
+)
 
 # A 2-ply search must fit comfortably inside a blitz move budget. Only the upper
 # bound is asserted: a lower bound would fail the build for being fast, and the
@@ -828,3 +831,76 @@ def test_an_immediate_draw_does_not_count_as_a_narrow_path() -> None:
         board, SearchConfig(narrow_path_weight=10.0)
     )
     assert result.move.uci() != "f6g8", "Black is 20cp better and should not take the draw"
+
+
+def _planner(human: Mapping[str, Mapping[str, float]], leaves: Mapping[str, int], default_cp: int = 0,
+             roots: Optional[Mapping[str, int]] = None) -> AdversarialSearcher:
+    return AdversarialSearcher(
+        ScriptedEvaluator(roots or {}, leaves, default_cp=default_cp), ScriptedHumanModel(human),
+        rng=random.Random(0),
+    )
+
+
+def test_it_keeps_thinking_while_every_idea_throws_something_away() -> None:
+    """Live game Gy6PqcCi, 14...a5: both ideas lost three pawns and the sound move,
+    which 8% of players would find, was never thought of."""
+    board = chess.Board()
+
+    def played(losing: int, margin: int) -> set[str]:
+        leaves, replies = _one_reply(board, {"a2a3": losing, "h2h3": losing, "d2d4": 10})
+        human = {**replies, board.fen(): {"a2a3": 0.6, "h2h3": 0.37, "d2d4": 0.03}}
+        searcher = _planner(human, {**leaves, board.fen(): 20})
+        config = SearchConfig(moves_considered=2, safety_threshold=350, rethink_margin=margin)
+        return {searcher.search(board, config).move.uci() for _ in range(60)}
+
+    assert "a2a3" in played(-280, margin=0), "this is the mistake"
+    assert played(-280, margin=100) == {"d2d4"}
+    assert "a2a3" in played(-60, margin=100), "a small mistake is what keeps it beatable"
+
+
+def test_a_gamble_may_only_cost_so_much() -> None:
+    """The payoff looks huge, but the attack has nothing behind it."""
+    board = chess.Board()
+    gamble = board.copy()
+    gamble.push_uci("g2g4")
+    leaves = {gamble.fen(): -280, _child_fen(gamble, "a7a6"): 900}
+    human = {board.fen(): {"g2g4": 0.5, "d2d4": 0.5}, gamble.fen(): {"a7a6": 1.0}}
+
+    def played(limit: int) -> str:
+        config = SearchConfig(moves_considered=2, safety_threshold=350, sacrifice_limit=limit)
+        return _planner(human, leaves).search(board, config).move.uci()
+
+    assert played(0) == "g2g4"
+    assert played(200) == "d2d4"
+
+
+def test_a_trap_is_followed_past_the_first_reply() -> None:
+    """After 1.e4 a6 nothing has happened yet; only the move after wins something."""
+    board = chess.Board()
+    quiet = board.copy()
+    for uci in ("e2e4", "a7a6"):
+        quiet.push_uci(uci)
+    sprung = quiet.copy()
+    sprung.push_uci("d2d4")
+    human = {
+        board.fen(): {"e2e4": 0.5, "h2h3": 0.5}, _child_fen(board, "e2e4"): {"a7a6": 1.0},
+        sprung.fen(): {"h7h6": 1.0}, _child_fen(board, "h2h3"): {"a7a6": 1.0},
+    }
+    leaves = {_child_fen(sprung, "h7h6"): 400, _child_fen(board, "h2h3", "a7a6"): 10}
+
+    def search(moves: int) -> SearchResult:
+        config = SearchConfig(moves_considered=2, plan_moves=moves)
+        return _planner(human, leaves, roots={"d2d4": 0}).search(board, config)
+
+    assert search(0).move.uci() == "h2h3"
+    ahead = search(1)
+    assert ahead.move.uci() == "e2e4" and ahead.expected_utility == pytest.approx(400)
+
+
+def test_capped_scores_keep_their_order() -> None:
+    from src.engine.search import tempered
+
+    scores = [-10000, -9998, -1500, -1000, -20, 0, 999, 1500, 9998, 10000]
+    capped = [tempered(score, 1000) for score in scores]
+    assert capped == sorted(capped) and len(set(capped)) == len(capped)
+    assert max(capped) < 1100 and tempered(-20, 1000) == -20 and tempered(9000, 0) == 9000

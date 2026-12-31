@@ -690,14 +690,19 @@ def test_humans_get_the_psychological_search_and_more_of_it_when_short_of_time()
 
     bot, _ = build_bot(FakeBots())
     seen = _searched_with(bot)
-    session = bot._start_session("g1", _game_full())
+    session = bot._start_session("g1", _game_full(opponent_rating=1500))
     bot._advance(session, {"moves": "", "status": "started", "wtime": 300000, "btime": 300000})
     bot._advance(session, {"moves": "", "status": "started", "wtime": 300000, "btime": 20000})
     relaxed, short = seen
     assert relaxed.safety_threshold == HUMAN_PLAY["safety_threshold"]
     assert relaxed.narrow_path_weight == HUMAN_PLAY["narrow_path_weight"]
     assert short.narrow_path_weight == 2 * HUMAN_PLAY["narrow_path_weight"], "the human has 20s"
-    assert relaxed.leaf_depth <= 6 and relaxed.root_depth <= 6, "not simply out-calculating them"
+    assert relaxed.leaf_depth <= 6, "not simply out-calculating them"
+    assert relaxed.rethink_margin and relaxed.sacrifice_limit, "but not blundering either"
+    bot._advance(session, {"moves": "", "status": "started", "wtime": 900000, "btime": 900000})
+    bot._advance(session, {"moves": "", "status": "started", "wtime": 60000, "btime": 900000})
+    bot._advance(session, {"moves": "", "status": "started", "wtime": 900000, "btime": 5000})
+    assert [config.plan_moves for config in seen] == [1, 1, 2, 0, 0], "it plans as far as time allows"
     from src.types import EngineMode
 
     assert relaxed.mode is EngineMode.OPPONENT_HUMAN
@@ -764,6 +769,10 @@ def test_the_bot_considers_less_as_its_clock_runs_out() -> None:
     ideas = [ideas_for(manager.budget_seconds(clock, 0.0), 2.0) for clock in clocks]
     assert ideas == sorted(ideas, reverse=True) and ideas[0] == 2.0 and ideas[-1] == 1.0
     assert 1.5 < ideas[1] < 2.0
+
+    from src.engine.bot_factory import HUMAN_PLAY
+
+    assert HUMAN_PLAY["moves_considered"] >= 2, "with time, never a move it compared to nothing"
 
 
 def test_a_position_the_searcher_calls_drawn_still_gets_the_bots_own_move() -> None:
@@ -1027,3 +1036,87 @@ def test_maia_is_told_the_rating_of_the_bot_the_human_is_facing() -> None:
     bot._start_session("g1", {**_game_full(), "white": {"id": BOT_ID, "rating": 2013},
                               "black": {"id": "human", "rating": 1250}})
     assert (maia.rating, maia.opponent_rating) == (1250, 2013)
+
+
+def test_the_bot_gambles_less_on_stronger_players() -> None:
+    weights = []
+    for rating in (1000, 1500, 2000):
+        bot, _ = build_bot(FakeBots())
+        seen = _searched_with(bot)
+        session = bot._start_session("g1", _game_full(opponent_rating=rating))
+        bot._advance(session, {"moves": "", "status": "started", "wtime": 300000, "btime": 300000})
+        weights.append((seen[0].gamble_weight, seen[0].gambit_lambda, seen[0].narrow_path_weight))
+    assert weights == [(1.4, 1.4, 42.0), (1.0, 1.0, 30.0), (0.6, 0.6, 18.0)]
+
+
+class FakeNotes:
+    def __init__(self, *texts: str, fails: bool = False) -> None:
+        self.texts, self.fails = list(texts), fails
+
+    def read(self, user_id: str) -> List[str]:
+        if self.fails:
+            raise requests.ConnectionError("no route")
+        return list(self.texts)
+
+    def add(self, user_id: str, text: str) -> None:
+        if self.fails:
+            raise requests.ConnectionError("no route")
+        self.texts.append(text)
+
+
+def test_a_player_who_beat_the_bot_is_played_as_stronger_next_time() -> None:
+    notes = FakeNotes("a friend from the club", "LatentBlunder: sent me a nice game x1")
+    ratings = []
+    for game in ("g1", "g2", "g3", "g4"):
+        bots = FakeBots(game_states={game: [
+            _game_full("e2e4"), _game_state("e2e4", status="mate", winner="black")]})
+        bot, model = build_bot(bots)
+        bot.notes = notes
+        bot.play_game(game)
+        ratings.append(model.rating)
+    assert ratings == [1630, 1720, 1810, 1830], "+90 a loss, never more than +200"
+    assert notes.texts[2] == "LatentBlunder: lost as white (mate) when they were 1630, game g1"
+
+
+def test_notes_never_cost_a_game_and_are_not_kept_on_bots_or_aborted_games() -> None:
+    from src.lichess.notes import rating_adjustment
+
+    bots = FakeBots(game_states={"g1": [_game_full(), _game_state("", status="mate", winner="white")]})
+    bot, model = build_bot(bots)
+    bot.notes = FakeNotes(fails=True)
+    bot.play_game("g1")
+    assert bots.moves and model.rating == 1630
+
+    for state, title, kept in (
+        (_game_state("", status="aborted"), "", 0),
+        (_game_state("", status="draw"), "", 1),
+        (_game_state("", status="mate", winner="white"), "BOT", 0),
+    ):
+        full = dict(_game_full("e2e4"))
+        full["black"] = {**full["black"], "title": title}
+        bot, _ = build_bot(FakeBots(game_states={"g1": [full, state]}))
+        bot.notes = notes = FakeNotes()
+        bot.play_game("g1")
+        assert len(notes.texts) == kept
+
+    won = "LatentBlunder: won as white (mate) when they were 1500, game a1"
+    assert rating_adjustment([won]) == rating_adjustment([won, won]) == -10
+
+
+def test_notes_use_the_documented_lichess_endpoint() -> None:
+    from src.lichess.notes import LichessNotes
+
+    sent: List[Any] = []
+
+    class Session(requests.Session):
+        def request(self, method: Any, url: Any, *args: Any, **kwargs: Any) -> requests.Response:
+            sent.append((str(method).upper(), url, kwargs.get("data")))
+            response = requests.Response()
+            response.status_code, response._content = 200, b'[{"text": "hello", "date": 1}]'
+            return response
+
+    notes = LichessNotes(Session())
+    assert notes.read("mary") == ["hello"]
+    notes.add("mary", "hi")
+    url = "https://lichess.org/api/user/mary/note"
+    assert sent == [("GET", url, None), ("POST", url, {"text": "hi"})]
